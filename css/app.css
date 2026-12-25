@@ -244,6 +244,7 @@ table.tbl td.num,table.tbl th.num{font-variant-numeric:tabular-nums}
   .modal-foot{flex-wrap:wrap}
   .modal-foot .btn{flex:1 1 auto}
   .toasts{top:64px;bottom:auto;left:10px;right:10px;max-width:none}
+  body:has(.modal-bg) .toasts{top:auto;bottom:calc(16px + env(safe-area-inset-bottom))}
 
   /* --- point of sale --- */
   .pos{display:block}
