@@ -67,10 +67,6 @@
         </div>
         <button class="btn ghost" id="saveLists">حفظ أسماء القوائم</button>
         <div class="hint">كل صنف ليه سعر في كل قائمة، والعميل بيتحدد له قائمة.</div>
-        <hr style="border:0;border-top:1px solid var(--line);margin:14px 0">
-        <h3>التصنيفات</h3>
-        <div id="catTree"></div>
-        <button class="btn ghost" id="addMainCat" style="margin-top:8px">+ تصنيف رئيسي</button>
       </div>
     </div>`;
 
@@ -93,51 +89,6 @@
       await PP.refreshMe();
       PP.toast('اتغيّر نوع المحل', 'ok');
       location.reload();
-    };
-    const cats = (await PP.get('/api/categories')).categories;
-    const treeBox = body.querySelector('#catTree');
-    treeBox.innerHTML = `<div class="table-wrap"><table class="tbl"><tbody>${PP.catTree(cats)
-      .map(
-        (t) => `<tr><td><b>${PP.esc(t.cat.name)}</b></td><td class="small muted">رئيسي</td><td style="white-space:nowrap">
-          <button class="btn sm ghost" data-add-sub="${t.cat.id}">+ فرعي</button>
-          <button class="btn sm ghost" data-ren="${t.cat.id}">تعديل</button>
-          <button class="btn sm ghost" data-del="${t.cat.id}">حذف</button></td></tr>` +
-          t.children
-            .map(
-              (c) => `<tr><td style="padding-right:26px">↳ ${PP.esc(c.name)}</td><td class="small muted">فرعي</td><td style="white-space:nowrap">
-            <button class="btn sm ghost" data-move="${c.id}">نقل</button>
-            <button class="btn sm ghost" data-ren="${c.id}">تعديل</button>
-            <button class="btn sm ghost" data-del="${c.id}">حذف</button></td></tr>`
-            )
-            .join('')
-      )
-      .join('')}</tbody></table></div>`;
-    PP.$$('[data-ren]', treeBox).forEach((b) => (b.onclick = async () => {
-      const c = cats.find((x) => x.id === b.dataset.ren);
-      await PP.formModal({ title: 'تعديل تصنيف', fields: [{ name: 'name', label: 'الاسم', value: c.name }], onSubmit: async (v) => { await PP.put('/api/categories/' + c.id, { name: v.name }); PP.route(); } });
-    }));
-    PP.$$('[data-del]', treeBox).forEach((b) => (b.onclick = async () => {
-      if (!(await PP.confirmBox('حذف التصنيف؟', { danger: true }))) return;
-      try {
-        await PP.del('/api/categories/' + b.dataset.del);
-        PP.route();
-      } catch (e) {
-        PP.err(e);
-      }
-    }));
-    PP.$$('[data-add-sub]', treeBox).forEach((b) => (b.onclick = async () => {
-      await PP.formModal({ title: 'تصنيف فرعي جديد', fields: [{ name: 'name', label: 'الاسم', value: '' }], onSubmit: async (v) => { await PP.post('/api/categories', { name: v.name, parentId: b.dataset.addSub }); PP.route(); } });
-    }));
-    PP.$$('[data-move]', treeBox).forEach((b) => (b.onclick = async () => {
-      const mains = cats.filter((x) => !x.parentId);
-      await PP.formModal({
-        title: 'نقل التصنيف',
-        fields: [{ name: 'parentId', label: 'التصنيف الرئيسي', type: 'select', options: mains.map((m) => ({ value: m.id, label: m.name })) }],
-        onSubmit: async (v) => { await PP.put('/api/categories/' + b.dataset.move, { parentId: v.parentId }); PP.route(); },
-      });
-    }));
-    body.querySelector('#addMainCat').onclick = async () => {
-      await PP.formModal({ title: 'تصنيف رئيسي جديد', fields: [{ name: 'name', label: 'الاسم', value: '' }], onSubmit: async (v) => { await PP.post('/api/categories', { name: v.name }); PP.route(); } });
     };
     body.querySelector('#saveLists').onclick = async () => {
       const priceLists = PP.$$('.plName', body).map((inp) => ({ id: inp.dataset.id, name: inp.value }));

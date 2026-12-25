@@ -2664,7 +2664,7 @@ module.exports = { seed, VERSION, blankDataFor, ALL_PERMS, CASHIER_PERMS, DEFAUL
 "server/routes/catalog.js": function(module, exports, require){
 'use strict';
 
-const { ApiError } = require('../lib/router');
+const { ApiError, requirePerm } = require('../lib/router');
 const { id, str, num, r2, categorySubtree } = require('../lib/util');
 const logic = require('../lib/logic');
 
@@ -2842,7 +2842,7 @@ function register(r) {
   r.get('/api/categories', (ctx) => ({ categories: ctx.db.categories.slice().sort((a, b) => (a.sort || 0) - (b.sort || 0)) }));
 
   r.post('/api/categories', (ctx) => {
-    if (ctx.user.role !== 'owner') throw new ApiError(403, 'للمالك فقط');
+    requirePerm(ctx, 'products');
     const name = str((ctx.body || {}).name, 60);
     if (!name) throw new ApiError(400, 'اكتب اسم التصنيف');
     const parentId = str((ctx.body || {}).parentId, 40) || null;
@@ -2858,7 +2858,7 @@ function register(r) {
   });
 
   r.put('/api/categories/:id', (ctx) => {
-    if (ctx.user.role !== 'owner') throw new ApiError(403, 'للمالك فقط');
+    requirePerm(ctx, 'products');
     const c = ctx.db.categories.find((x) => x.id === ctx.params.id);
     if (!c) throw new ApiError(404, 'التصنيف غير موجود');
     const name = str((ctx.body || {}).name, 60);
@@ -2880,7 +2880,7 @@ function register(r) {
   });
 
   r.del('/api/categories/:id', (ctx) => {
-    if (ctx.user.role !== 'owner') throw new ApiError(403, 'للمالك فقط');
+    requirePerm(ctx, 'products');
     const c = ctx.db.categories.find((x) => x.id === ctx.params.id);
     if (!c) throw new ApiError(404, 'التصنيف غير موجود');
     if (ctx.db.products.some((p) => p.categoryId === c.id)) throw new ApiError(400, 'فيه أصناف في التصنيف ده');

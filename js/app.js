@@ -9,6 +9,7 @@
     { key: 'pos', label: 'نقطة البيع', icon: 'pos', view: 'pos', perm: 'sales' },
     { key: 'sales', label: 'الفواتير', icon: 'sales', view: 'sales', perm: 'sales' },
     { key: 'products', label: 'الأصناف', icon: 'products', view: 'products', perm: 'products' },
+    { key: 'categories', label: 'التصنيفات', icon: 'tree', view: 'categories', perm: 'products' },
     { key: 'stock', label: 'المخزون', icon: 'stock', view: 'stock', perm: 'stock' },
     { key: 'stocktake', label: 'الجرد', icon: 'clipboard', view: 'stocktake', perm: 'stock' },
     { key: 'purchases', label: 'المشتريات', icon: 'purchases', view: 'purchases', perm: 'purchases', owner: true },

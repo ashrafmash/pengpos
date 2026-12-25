@@ -29,6 +29,7 @@
     trash: '<path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 14h10l1-14"/>',
     print: '<path d="M6 9V3h12v6"/><rect x="3" y="9" width="18" height="8" rx="2"/><path d="M7 17h10v4H7z"/>',
     search: '<circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/>',
+    tree: '<path d="M4 4h6v4H4z"/><path d="M14 10h6v4h-6z"/><path d="M14 18h6v4h-6z"/><path d="M7 8v12h7"/><path d="M17 14v4"/>',
     clipboard: '<rect x="6" y="4" width="12" height="17" rx="2"/><path d="M9 4V3h6v1"/><path d="M9 10h6M9 14h4"/>',
     back: '<path d="M15 18l-6-6 6-6"/>',
   };

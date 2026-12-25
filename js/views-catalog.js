@@ -26,7 +26,7 @@
   }
 
   function newProduct(existing, categories, products) {
-    const p = existing || { name: '', sku: '', barcode: '', categoryId: categories[0] ? categories[0].id : '', units: [{ name: 'قطعة', factor: 1, price: 0 }], cost: 0, minStock: '', wholesalePrice: '', isService: false, notes: '', recipe: [] };
+    const p = existing || { name: '', sku: '', barcode: '', categoryId: '', units: [{ name: 'قطعة', factor: 1, price: 0 }], cost: 0, minStock: '', wholesalePrice: '', isService: false, notes: '', recipe: [] };
     const compProducts = products.filter((x) => x.id !== p.id);
     const unitOptions = (prod, sel) => {
       const us = (prod && prod.units) || [];
@@ -51,7 +51,7 @@
       wide: true,
       body: `<div class="grid c2">
         <div class="field"><label>اسم الصنف</label><input class="input" id="pName" value="${PP.esc(p.name)}"></div>
-        <div class="field"><label>التصنيف</label><select class="input" id="pCat">${PP.catTree(categories)
+        <div class="field"><label>التصنيف</label><select class="input" id="pCat"><option value="" ${!p.categoryId ? 'selected' : ''}>بدون تصنيف</option>${PP.catTree(categories)
           .map((t) => `<optgroup label="${PP.esc(t.cat.name)}"><option value="${t.cat.id}" ${t.cat.id === p.categoryId ? 'selected' : ''}>${PP.esc(t.cat.name)}</option>${t.children.map((c) => `<option value="${c.id}" ${c.id === p.categoryId ? 'selected' : ''}>— ${PP.esc(c.name)}</option>`).join('')}</optgroup>`)
           .join('')}</select></div>
       </div>
@@ -63,6 +63,7 @@
         <div class="field"><label>سعر التكلفة (للوحدة الأساسية)</label><input class="input" id="pCost" type="number" step="0.01" value="${p.cost || 0}"></div>
         <div class="field"><label>حد التنبيه للمخزون</label><input class="input" id="pMin" type="number" step="0.001" value="${p.minStock == null ? '' : p.minStock}" placeholder="افتراضي 5"></div>
       </div>
+      ${existing ? '' : `<div class="field"><label>الرصيد الافتتاحي (اختياري)</label><input class="input" id="pOpen" type="number" step="0.001" min="0" placeholder="0"><div class="hint">الكمية اللي عندك من الصنف دلوقتي — بتتسجل حركة مخزون باسم «رصيد افتتاحي».</div></div>`}
       <div class="field"><label>أسعار قوائم الأسعار (للوحدة الأساسية)</label>
         <div class="grid c3">
           ${(PP.state.settings.priceLists || []).map((l) => `<div><label class="small muted">${PP.esc(l.name)}</label><input class="input priceList" data-list="${l.id}" type="number" step="0.01" value="${(p.prices && p.prices[l.id] != null) ? p.prices[l.id] : (l.id === 'retail' ? (p.price || 0) : '')}"></div>`).join('')}
@@ -199,8 +200,16 @@
               body.recipe = [];
             }
             if (!body.name) throw new Error('اكتب اسم الصنف');
-            if (existing) await PP.put('/api/products/' + existing.id, body);
-            else await PP.post('/api/products', body);
+            if (existing) {
+              await PP.put('/api/products/' + existing.id, body);
+            } else {
+              const created = await PP.post('/api/products', body);
+              const openEl = mm.body.querySelector('#pOpen');
+              const opening = openEl ? Number(openEl.value) : 0;
+              if (opening > 0) {
+                await PP.post('/api/products/' + created.product.id + '/adjust', { qty: opening, mode: 'set', note: 'رصيد افتتاحي' });
+              }
+            }
             mm.close();
             PP.toast('تم الحفظ', 'ok');
             PP.route();
@@ -229,7 +238,7 @@
       <select class="input" id="pcat" style="width:auto"><option value="">كل التصنيفات</option>${PP.catTree(categories)
         .map((t) => `<optgroup label="${PP.esc(t.cat.name)}"><option value="${t.cat.id}" ${st.cat === t.cat.id ? 'selected' : ''}>${PP.esc(t.cat.name)} (كل)</option>${t.children.map((c) => `<option value="${c.id}" ${st.cat === c.id ? 'selected' : ''}>— ${PP.esc(c.name)}</option>`).join('')}</optgroup>`)
         .join('')}</select>
-      ${PP.can('settings') ? `<button class="btn ghost" id="importBtn">استيراد CSV</button><button class="btn" id="newBtn">+ صنف جديد</button>` : ''}
+      ${PP.can('settings') ? `<button class="btn ghost" id="tplBtn">نزّل القالب</button><button class="btn ghost" id="importBtn">استيراد أصناف</button><button class="btn" id="newBtn">+ صنف جديد</button>` : ''}
     </div>
     <div class="table-wrap"><table class="tbl"><thead><tr>
       <th>الصنف</th><th>التصنيف</th><th>الوحدة</th><th class="num">السعر</th><th class="num">متوسط التكلفة</th><th class="num">المخزون</th><th>الحالة</th><th></th>
@@ -284,67 +293,242 @@
     const nb = host.querySelector('#newBtn');
     if (nb) nb.onclick = () => newProduct(null, categories, products);
     const ib = host.querySelector('#importBtn');
-    if (ib) ib.onclick = () => importCsv(categories, products);
+    if (ib) ib.onclick = () => importProducts(categories, products);
+    const tb = host.querySelector('#tplBtn');
+    if (tb) tb.onclick = () => PP.importFiles.downloadTemplate();
   }
 
-  function importCsv(categories, products) {
+  const IMPORT_COLS = ['الاسم', 'الوحدة', 'السعر', 'التكلفة', 'المخزون', 'الباركود', 'التصنيف'];
+
+  function numOrNull(v) {
+    const t = String(v == null ? '' : v).trim();
+    if (t === '') return 0;
+    const n = Number(t.replace(/\s/g, '').replace(/,/g, '.'));
+    return Number.isFinite(n) ? n : null;
+  }
+
+  // Works out exactly what an import would do, before anything is written.
+  function planImport(rows, products, categories, defaultCategoryId) {
+    const valid = [];
+    const fails = [];
+    const newCategories = [];
+    const seenNames = new Set(products.map((p) => p.name.trim()));
+    const seenBarcodes = new Set(products.filter((p) => p.barcode).map((p) => String(p.barcode).trim()));
+    const catByName = new Map(categories.map((c) => [c.name.trim(), c.id]));
+    let headerSkipped = false;
+
+    rows.forEach((cols, i) => {
+      const rowNo = i + 1;
+      const c = (n) => String(cols[n] == null ? '' : cols[n]).trim();
+      const name = c(0);
+      const unit = c(1);
+      const priceRaw = c(2);
+      const costRaw = c(3);
+      const stockRaw = c(4);
+      const barcode = c(5);
+      const categoryName = c(6);
+      if (!name && !unit && !priceRaw && !costRaw && !stockRaw && !barcode && !categoryName) return;
+      if (!headerSkipped && rowNo === 1 && /^(الاسم|name|اسم الصنف)$/i.test(name)) {
+        headerSkipped = true;
+        return;
+      }
+      if (!name) {
+        fails.push({ rowNo, name: '—', reason: 'الصنف من غير اسم' });
+        return;
+      }
+      const price = numOrNull(priceRaw);
+      if (price === null || price < 0) {
+        fails.push({ rowNo, name, reason: 'السعر مش رقم صحيح' });
+        return;
+      }
+      const cost = numOrNull(costRaw);
+      if (cost === null || cost < 0) {
+        fails.push({ rowNo, name, reason: 'التكلفة مش رقم صحيح' });
+        return;
+      }
+      const stock = numOrNull(stockRaw);
+      if (stock === null || stock < 0) {
+        fails.push({ rowNo, name, reason: 'المخزون مش رقم صحيح' });
+        return;
+      }
+      if (seenNames.has(name)) {
+        fails.push({ rowNo, name, reason: 'الصنف موجود بالفعل بنفس الاسم' });
+        return;
+      }
+      if (barcode && seenBarcodes.has(barcode)) {
+        fails.push({ rowNo, name, reason: 'الباركود مستخدم بالفعل' });
+        return;
+      }
+      let categoryId = null;
+      let newCategory = false;
+      let defaulted = false;
+      let catLabel = categoryName;
+      if (categoryName) {
+        if (catByName.has(categoryName)) categoryId = catByName.get(categoryName);
+        else {
+          newCategory = true;
+          if (!newCategories.includes(categoryName)) newCategories.push(categoryName);
+        }
+      } else if (defaultCategoryId) {
+        const dc = categories.find((c) => c.id === defaultCategoryId);
+        if (dc) {
+          categoryId = dc.id;
+          catLabel = dc.name;
+          defaulted = true;
+        }
+      }
+      seenNames.add(name);
+      if (barcode) seenBarcodes.add(barcode);
+      valid.push({ rowNo, name, unit: unit || 'قطعة', price, cost, stock, barcode, categoryName: catLabel, categoryId, newCategory, defaulted });
+    });
+
+    const defaulted = valid.filter((v) => v.defaulted).length;
+    return { valid, fails, newCategories, defaulted };
+  }
+
+  function planSummary(plan) {
+    return `<div class="plan-kpis">
+      <div class="kpi ok"><div class="lbl">هيتضاف</div><div class="val">${plan.valid.length}</div><div class="small muted">صنف</div></div>
+      <div class="kpi brand"><div class="lbl">تصنيفات جديدة</div><div class="val">${plan.newCategories.length}</div><div class="small muted">${plan.newCategories.length ? PP.esc(plan.newCategories.slice(0, 3).join('، ')) + (plan.newCategories.length > 3 ? '…' : '') : 'كلها موجودة'}</div></div>
+      <div class="kpi ${plan.fails.length ? 'danger' : ''}"><div class="lbl">هتتخطى</div><div class="val">${plan.fails.length}</div><div class="small muted">سطر</div></div>
+    </div>
+    ${plan.defaulted ? `<div class="alert info" style="margin:0 0 10px">${plan.defaulted} سطر من غير تصنيف هياخد التصنيف الافتراضي اللي اخترته.</div>` : ''}`;
+  }
+
+  function planDetail(plan) {
+    const failRows = plan.fails
+      .slice(0, 40)
+      .map((f) => `<tr><td class="num">${f.rowNo}</td><td>${PP.esc(f.name)}</td><td>${PP.esc(f.reason)}</td></tr>`)
+      .join('');
+    const okRows = plan.valid
+      .slice(0, 12)
+      .map(
+        (r) => `<tr><td class="num">${r.rowNo}</td><td>${PP.esc(r.name)}</td><td>${PP.esc(r.unit)}</td><td class="num">${PP.money(r.price)}</td><td class="num">${PP.money(r.cost)}</td><td class="num">${PP.qty(r.stock)}</td><td>${PP.esc(r.categoryName || 'بدون تصنيف')}${r.newCategory ? ' <span class="tag info">جديد</span>' : ''}${r.defaulted ? ' <span class="tag warn">افتراضي</span>' : ''}</td></tr>`
+      )
+      .join('');
+    return `
+      ${plan.fails.length ? `<h3 style="margin-top:12px">سطور هتتخطى</h3>
+      <div class="table-wrap"><table class="tbl"><thead><tr><th class="num">السطر</th><th>الصنف</th><th>السبب</th></tr></thead><tbody>${failRows}</tbody></table></div>
+      ${plan.fails.length > 40 ? `<div class="hint">وأول ٤٠ سطر بس معروضين هنا.</div>` : ''}` : ''}
+      ${plan.valid.length ? `<h3 style="margin-top:14px">أول ${Math.min(12, plan.valid.length)} صنف هيتضاف</h3>
+      <div class="table-wrap"><table class="tbl"><thead><tr><th class="num">السطر</th><th>الصنف</th><th>الوحدة</th><th class="num">السعر</th><th class="num">التكلفة</th><th class="num">المخزون</th><th>التصنيف</th></tr></thead><tbody>${okRows}</tbody></table></div>
+      ${plan.valid.length > 12 ? `<div class="hint">و${plan.valid.length - 12} صنف كمان.</div>` : ''}` : ''}`;
+  }
+
+  function importProducts(categories, products) {
     const m = PP.modal({
-      title: 'استيراد أصناف من CSV',
+      title: 'استيراد أصناف',
       wide: true,
-      body: `<div class="alert info">الملف لازم يكون CSV بترميز UTF-8، والأعمدة بالترتيب: <b>الاسم، الوحدة، السعر، التكلفة، المخزون، الباركود، التصنيف</b>. أول سطر ممكن يكون عناوين.</div>
-      <div class="field"><label>الملف</label><input class="input" type="file" id="csvFile" accept=".csv,text/csv"></div>
-      <div class="field"><label>أو الصق المحتوى هنا</label><textarea class="input" id="csvText" rows="8" placeholder="اسم الصنف,قطعة,10,7,50,6221031,بقالة جافة"></textarea></div>
-      <div id="csvPreview" class="small muted"></div>`,
-      footer: `<button class="btn" id="doImport">استيراد</button><button class="btn ghost" data-close>إلغاء</button>`,
+      body: `<div class="alert info">الأعمدة بالترتيب: <b>${IMPORT_COLS.join('، ')}</b>. أول سطر ممكن يكون عناوين. التصنيف اللي مش موجود بيتعمل لوحده.</div>
+      <div class="btn-row" style="margin-bottom:10px"><button class="btn ghost sm" id="dlTpl">نزّل القالب (CSV)</button><span class="small muted">يفتح في Excel، وفيه ٣ أصناف أمثلة</span></div>
+      <div class="field"><label>التصنيف الافتراضي للسطور اللي من غير تصنيف</label>
+        <select class="input" id="impDefaultCat"><option value="">بدون تصنيف (سيبها فاضية)</option>${PP.catTree(categories)
+          .map((t) => `<optgroup label="${PP.esc(t.cat.name)}"><option value="${t.cat.id}">${PP.esc(t.cat.name)}</option>${t.children.map((c) => `<option value="${c.id}">— ${PP.esc(c.name)}</option>`).join('')}</optgroup>`)
+          .join('')}</select></div>
+      <div class="field"><label>الملف — CSV أو Excel (.xlsx)</label><input class="input" type="file" id="impFile" accept=".csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"></div>
+      <div class="field"><label>أو الصق محتوى CSV هنا</label><textarea class="input" id="impText" rows="4" placeholder="اسم الصنف,قطعة,10,7,50,6221031,بقالة جافة"></textarea></div>
+      <div id="impPlan" class="small muted">اختار ملف أو الصق محتوى لعرض اللي هيتعمل قبل ما تستورد.</div>`,
+      footer: `<button class="btn" id="doImport" disabled>استيراد</button><button class="btn ghost" data-close>إلغاء</button>`,
       onOpen: (mm) => {
-        let text = '';
-        mm.body.querySelector('#csvFile').onchange = async (e) => {
+        let rows = [];
+        let plan = null;
+        const planBox = mm.body.querySelector('#impPlan');
+        const btn = mm.root.querySelector('#doImport');
+        const defSel = mm.body.querySelector('#impDefaultCat');
+        const setPlan = (r) => {
+          rows = r || [];
+          plan = planImport(rows, products, categories, defSel.value || null);
+          if (!rows.length) {
+            planBox.innerHTML = 'الملف فاضي أو مش مقروء.';
+            btn.disabled = true;
+            return;
+          }
+          planBox.innerHTML = planSummary(plan) + planDetail(plan);
+          btn.disabled = !plan.valid.length;
+          btn.textContent = plan.valid.length ? `استيراد ${plan.valid.length} صنف` : 'استيراد';
+        };
+        mm.body.querySelector('#dlTpl').onclick = () => PP.importFiles.downloadTemplate();
+        defSel.onchange = () => {
+          if (rows.length) setPlan(rows);
+        };
+        mm.body.querySelector('#impFile').onchange = async (e) => {
           const f = e.target.files[0];
           if (!f) return;
-          text = await f.text();
-          mm.body.querySelector('#csvText').value = text.slice(0, 5000);
-          preview();
+          planBox.textContent = 'بيقرا الملف…';
+          try {
+            const r = await PP.importFiles.rowsFromFile(f);
+            mm.body.querySelector('#impText').value = '';
+            setPlan(r);
+          } catch (err) {
+            planBox.innerHTML = `<div class="err">${PP.esc(err.message || 'مش قادر يقرا الملف')}</div>`;
+            btn.disabled = true;
+          }
         };
-        const preview = () => {
-          const raw = (text || mm.body.querySelector('#csvText').value || '').trim();
-          const lines = raw.split(/\r?\n/).filter(Boolean);
-          mm.body.querySelector('#csvPreview').textContent = lines.length ? `عدد السطور: ${lines.length}` : 'مفيش بيانات';
+        mm.body.querySelector('#impText').oninput = (e) => {
+          const t = e.target.value;
+          if (!t.trim()) {
+            planBox.textContent = 'اختار ملف أو الصق محتوى لعرض اللي هيتعمل قبل ما تستورد.';
+            btn.disabled = true;
+            return;
+          }
+          setPlan(PP.importFiles.parseCSV(t));
         };
-        mm.body.querySelector('#csvText').oninput = () => {
-          text = '';
-          preview();
-        };
-        mm.root.querySelector('#doImport').onclick = async () => {
-          const btn = mm.root.querySelector('#doImport');
+        btn.onclick = async () => {
+          if (!plan || !plan.valid.length) return;
           btn.disabled = true;
-          const raw = (text || mm.body.querySelector('#csvText').value || '').trim();
-          const lines = raw.split(/\r?\n/).filter(Boolean);
-          let ok = 0;
-          let fail = 0;
-          for (let i = 0; i < lines.length; i++) {
-            const cols = lines[i].split(',').map((x) => x.trim());
-            if (i === 0 && /اسم|name/i.test(cols[0])) continue;
-            if (!cols[0]) continue;
-            const catName = cols[6] || '';
-            const cat = categories.find((c) => c.name === catName);
+          btn.textContent = 'بيستورد…';
+          const catIds = {};
+          const createdCats = [];
+          for (const name of plan.newCategories) {
             try {
-              const res = await PP.post('/api/products', {
-                name: cols[0],
-                units: [{ name: cols[1] || 'قطعة', factor: 1, price: Number(cols[2]) || 0 }],
-                cost: Number(cols[3]) || 0,
-                categoryId: cat ? cat.id : (categories[0] || {}).id || null,
-                barcode: cols[5] || '',
-              });
-              const stock = Number(cols[4]) || 0;
-              if (stock) await PP.post('/api/products/' + res.product.id + '/adjust', { qty: stock, mode: 'set', note: 'رصيد افتتاحي من الاستيراد' });
-              ok++;
+              const r = await PP.post('/api/categories', { name });
+              catIds[name] = r.category.id;
+              createdCats.push(name);
             } catch (e) {
-              fail++;
+              /* the rows that need it will fail below with the real reason */
             }
           }
-          mm.close();
-          PP.toast(`تم استيراد ${ok} صنف${fail ? ` وفشل ${fail}` : ''}`, ok ? 'ok' : 'err');
-          PP.route();
+          let ok = 0;
+          const failed = plan.fails.slice();
+          for (const row of plan.valid) {
+            try {
+              const catId = row.newCategory ? catIds[row.categoryName] || null : row.categoryId;
+              const res = await PP.post('/api/products', {
+                name: row.name,
+                units: [{ name: row.unit, factor: 1, price: row.price }],
+                cost: row.cost,
+                barcode: row.barcode,
+                categoryId: catId,
+              });
+              if (row.stock) {
+                await PP.post('/api/products/' + res.product.id + '/adjust', { qty: row.stock, mode: 'set', note: 'رصيد افتتاحي من الاستيراد' });
+              }
+              ok++;
+            } catch (e) {
+              failed.push({ rowNo: row.rowNo, name: row.name, reason: e.message || 'خطأ غير معروف' });
+            }
+          }
+          const failRows = failed
+            .slice(0, 40)
+            .map((f) => `<tr><td class="num">${f.rowNo}</td><td>${PP.esc(f.name)}</td><td>${PP.esc(f.reason)}</td></tr>`)
+            .join('');
+          mm.body.innerHTML = `<div class="plan-kpis">
+            <div class="kpi ok"><div class="lbl">اتضاف</div><div class="val">${ok}</div><div class="small muted">صنف</div></div>
+            <div class="kpi brand"><div class="lbl">تصنيفات اتعملت</div><div class="val">${createdCats.length}</div><div class="small muted">${PP.esc(createdCats.slice(0, 3).join('، ') || '—')}</div></div>
+            <div class="kpi ${failed.length ? 'danger' : ''}"><div class="lbl">اتخطى</div><div class="val">${failed.length}</div><div class="small muted">سطر</div></div>
+          </div>
+          ${failed.length ? `<h3 style="margin-top:14px">السطور اللي اتخطت والسبب</h3>
+          <div class="table-wrap"><table class="tbl"><thead><tr><th class="num">السطر</th><th>الصنف</th><th>السبب</th></tr></thead><tbody>${failRows}</tbody></table></div>` : '<div class="alert info" style="margin-top:12px">كل السطور اتستوردت.</div>'}`;
+          mm.foot.innerHTML = '<button class="btn" id="impDone">تمام</button><button class="btn ghost" id="impGo">استعراض الأصناف</button>';
+          mm.foot.querySelector('#impDone').onclick = () => {
+            mm.close();
+            PP.route();
+          };
+          mm.foot.querySelector('#impGo').onclick = () => {
+            mm.close();
+            location.hash = '#/products';
+            PP.route();
+          };
         };
       },
     });
