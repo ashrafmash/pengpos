@@ -1,0 +1,15 @@
+{
+  "name": "pengpos",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Pengpos - برنامج نقاط بيع عربي للمحلات الصغيرة (Penglake)",
+  "main": "server/server.js",
+  "scripts": {
+    "start": "node server/server.js",
+    "test": "node test/e2e.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT"
+}
