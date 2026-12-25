@@ -39,10 +39,9 @@
 
     const rowMain = (t) =>
       `<tr>
-        <td><b>${PP.esc(t.cat.name)}</b></td>
-        <td class="small muted">رئيسي</td>
+        <td><b>${PP.esc(t.cat.name)}</b><div class="small muted">رئيسي</div></td>
         <td class="num"><span class="badge-num">${cnt.total(t.cat.id, t.children)}</span></td>
-        <td style="white-space:nowrap">${
+        <td class="cat-actions">${
           canEdit
             ? `<button class="btn sm ghost" data-sub="${t.cat.id}">+ فرعي</button>
                <button class="btn sm ghost" data-ren="${t.cat.id}">تعديل</button>
@@ -53,10 +52,9 @@
       t.children
         .map(
           (c) => `<tr>
-          <td style="padding-right:26px">↳ ${PP.esc(c.name)}</td>
-          <td class="small muted">فرعي</td>
+          <td style="padding-right:22px">↳ ${PP.esc(c.name)}<div class="small muted">فرعي</div></td>
           <td class="num"><span class="badge-num">${cnt.direct.get(c.id) || 0}</span></td>
-          <td style="white-space:nowrap">${
+          <td class="cat-actions">${
             canEdit
               ? `<button class="btn sm ghost" data-move="${c.id}">نقل</button>
                  <button class="btn sm ghost" data-ren="${c.id}">تعديل</button>
@@ -76,9 +74,9 @@
     <div class="card">
       ${
         tree.length
-          ? `<div class="table-wrap"><table class="tbl"><thead><tr><th>التصنيف</th><th>المستوى</th><th class="num">أصناف</th><th></th></tr></thead>
+          ? `<div class="table-wrap"><table class="tbl"><thead><tr><th>التصنيف</th><th class="num">أصناف</th><th></th></tr></thead>
              <tbody>${tree.map(rowMain).join('')}
-             <tr><td class="muted">بدون تصنيف</td><td class="small muted">—</td><td class="num"><span class="badge-num">${cnt.none}</span></td><td></td></tr>
+             <tr><td class="muted">بدون تصنيف</td><td class="num"><span class="badge-num">${cnt.none}</span></td><td></td></tr>
              </tbody></table></div>`
           : `<div class="empty">مفيش تصنيفات لسه. ابدأ بتصنيف رئيسي، وبعدها ضيف تحته فروع.</div>`
       }
