@@ -219,7 +219,9 @@
       } catch (e) {}
       throw new Error(msg);
     }
-    const html = await res.text();
+    let html = await res.text();
+    // the preview dialog carries its own print and close buttons
+    html = html.replace(/<div class="toolbar">[\s\S]*?<\/div>/, '');
     return URL.createObjectURL(new Blob([html], { type: 'text/html; charset=utf-8' }));
   };
 

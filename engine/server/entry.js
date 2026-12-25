@@ -153,7 +153,16 @@ async function handleApi(method, pathname, searchParams, headers, bodyObj) {
 }
 
 function htmlResponse(status, html) {
-  return new Response(html, { status: status, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } });
+  return new Response(fixPrintPaths(html), { status: status, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } });
+}
+
+// The print pages are written for a server at the site root. On the phone they
+// are opened as blob documents, so root-absolute asset paths must be made
+// absolute against where the app actually lives.
+function fixPrintPaths(html) {
+  if (typeof html !== 'string' || html.indexOf("'/") < 0) return html;
+  const base = new URL('.', location.href).href;
+  return html.replace(/(["'(])\/(?!\/)/g, (m, pre) => pre + base);
 }
 
 async function handlePrint(pathname, searchParams) {
@@ -290,6 +299,12 @@ async function start() {
   });
   window.addEventListener('pagehide', leaving);
   window.addEventListener('beforeunload', leaving);
+  // Ask the browser to keep the shop's data instead of evicting it when the
+  // phone runs low on space.
+  try {
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+  } catch (e) {}
+
   if ('serviceWorker' in navigator) {
     const reg = () =>
       navigator.serviceWorker.register('sw.js', { scope: './' }).catch((e) => console.warn('sw failed: ' + ((e && e.message) || e)));

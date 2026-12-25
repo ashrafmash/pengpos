@@ -12,7 +12,14 @@ const KEYLEN = 64;
 const DIGEST = 'sha512';
 const SESSION_HOURS = 12;
 
+function requireSecure() {
+  if (!self.crypto || !self.crypto.subtle) {
+    throw new Error('المتصفح مش بيسمح بتشفير كلمة السر على العنوان ده. افتح البرنامج من لينك https.');
+  }
+}
+
 async function hashSecret(secret, salt) {
+  requireSecure();
   const s = salt || bytesToHex(nodeCrypto.randomBytes(32));
   const h = await nodeCrypto.pbkdf2(String(secret), hexToBytes(s), ITER, KEYLEN, DIGEST);
   return { algo: 'pbkdf2-sha512', iter: ITER, salt: s, hash: bytesToHex(h) };
@@ -20,6 +27,7 @@ async function hashSecret(secret, salt) {
 
 async function verifySecret(secret, rec) {
   if (!rec || !rec.salt || !rec.hash) return false;
+  requireSecure();
   try {
     const iter = Number(rec.iter) || ITER;
     const h = await nodeCrypto.pbkdf2(String(secret), hexToBytes(rec.salt), iter, KEYLEN, DIGEST);
