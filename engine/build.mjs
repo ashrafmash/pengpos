@@ -69,7 +69,8 @@ for (const [id, src] of Object.entries(modules)) {
   }
 }
 
-const bundle = `/* Pengpos ${new Date().toISOString().slice(0, 10)} — phone build engine.
+const VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'server', 'package.json'), 'utf8')).version;
+const bundle = `/* Pengpos ${VERSION} — phone build engine.
    Runs the desktop build's own server logic inside the browser, over IndexedDB. */
 (function () {
 'use strict';
@@ -107,6 +108,23 @@ window.PPEngine = __require('server/entry.js');
 
 fs.mkdirSync(path.dirname(OUT), { recursive: true });
 fs.writeFileSync(OUT, bundle);
+
+// رقم النسخة في مكان واحد بس: server/package.json. ملف الـservice worker
+// بياخد نفس الرقم، فالكاش بيتغيّر مع كل نسخة جديدة وما بيفضلش يخدم كود قديم.
+const SW = path.join(ROOT, '..', 'sw.js');
+try {
+  let sw = fs.readFileSync(SW, 'utf8');
+  const cur = /const VERSION = 'pengpos-([^']*)';/.exec(sw);
+  const suffix = cur && /-phone-(\d+)$/.exec(cur[1]) ? /-phone-(\d+)$/.exec(cur[1])[1] : '1';
+  const next = `const VERSION = 'pengpos-${VERSION}-phone-${suffix}';`;
+  if (cur && cur[0] !== next) {
+    sw = sw.replace(cur[0], next);
+    fs.writeFileSync(SW, sw);
+    console.log('sw cache:', next);
+  }
+} catch (e) {
+  console.warn('sw.js not updated:', e.message);
+}
 console.log('modules:', Object.keys(modules).length);
 console.log('bytes:', bundle.length);
 for (const id of Object.keys(modules)) console.log('  ', id);
