@@ -12,6 +12,7 @@
     { key: 'categories', label: 'التصنيفات', icon: 'tree', view: 'categories', perm: 'products' },
     { key: 'stock', label: 'المخزون', icon: 'stock', view: 'stock', perm: 'stock' },
     { key: 'stocktake', label: 'الجرد', icon: 'clipboard', view: 'stocktake', perm: 'stock' },
+    { key: 'expiry', label: 'الصلاحية', icon: 'alert', view: 'expiry', perm: 'stock' },
     { key: 'purchases', label: 'المشتريات', icon: 'purchases', view: 'purchases', perm: 'purchases', owner: true },
     { key: 'suppliers', label: 'الموردين', icon: 'suppliers', view: 'suppliers', perm: 'suppliers', owner: true },
     { key: 'customers', label: 'العملاء', icon: 'customers', view: 'customers', perm: 'customers' },
@@ -277,7 +278,7 @@
         <div class="topbar">
           <h1 id="pageTitle">نقطة البيع</h1>
           <div class="spacer"></div>
-          <div class="who"><span id="cashState" class="tag">—</span><div class="avatar">${PP.esc((PP.state.user.name || '؟').slice(0, 1))}</div><span id="userName">${PP.esc(PP.state.user.name)}</span></div>
+          <div class="who"><button class="pill danger" id="expiryPill" style="display:none"></button><span id="cashState" class="tag">—</span><div class="avatar">${PP.esc((PP.state.user.name || '؟').slice(0, 1))}</div><span id="userName">${PP.esc(PP.state.user.name)}</span></div>
         </div>
         <div class="content" id="view"></div>
       </div>
@@ -305,8 +306,28 @@
     };
 
     updateCashBadge();
+    updateExpiryPill(PP.state.me);
     window.addEventListener('hashchange', route);
   }
+
+  // the one alert he should not have to go looking for: something has gone off
+  function updateExpiryPill(me) {
+    const el = $('#expiryPill');
+    if (!el) return;
+    const ex = (me && me.expiry) || {};
+    const expired = Number(ex.expired) || 0;
+    const soon = Number(ex.soon) || 0;
+    if (!expired && !soon) {
+      el.style.display = 'none';
+      return;
+    }
+    el.style.display = '';
+    el.className = 'pill ' + (expired ? 'danger' : '');
+    el.textContent = expired ? `منتهي: ${expired}` : `قرب ينتهي: ${soon}`;
+    el.title = 'افتح شاشة الصلاحية';
+    el.onclick = () => PP.go('expiry');
+  }
+  PP.updateExpiryPill = updateExpiryPill;
 
   function updateCashBadge() {
     const el = $('#cashState');
@@ -326,6 +347,7 @@
     const me = await PP.get('/api/me');
     adopt(me);
     updateCashBadge();
+    updateExpiryPill(me);
     return me;
   }
   PP.refreshMe = refreshMe;
@@ -357,6 +379,15 @@
       host.innerHTML = `<div class="alert danger">${PP.esc(e.message || 'حصل خطأ')}</div>`;
       PP.err(e);
     }
+    // the expiry alert and the shift badge follow the data, not only the login
+    PP.get('/api/me')
+      .then((me) => {
+        PP.state.me = me;
+        PP.state.openSession = me.openSession;
+        updateExpiryPill(me);
+        updateCashBadge();
+      })
+      .catch(() => {});
   }
   PP.route = route;
   PP.go = (v) => {

@@ -1,5 +1,5 @@
 /* Pengpos service worker — the whole app is cached so it runs with no network. */
-const VERSION = 'pengpos-1.0.0-phone-5';
+const VERSION = 'pengpos-1.1.0-phone-1';
 const ASSETS = [
   './',
   'index.html',
@@ -8,6 +8,8 @@ const ASSETS = [
   'js/engine.js',
   'js/core.js',
   'js/icons.js',
+  'js/barcode.js',
+  'js/attachments.js',
   'js/views-pos.js',
   'js/import.js',
   'js/views-catalog.js',
@@ -16,6 +18,7 @@ const ASSETS = [
   'js/views-ops.js',
   'js/views-more.js',
   'js/views-stocktake.js',
+  'js/views-expiry.js',
   'js/views-reports.js',
   'js/views-admin.js',
   'js/app.js',

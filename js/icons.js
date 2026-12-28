@@ -32,6 +32,10 @@
     tree: '<path d="M4 4h6v4H4z"/><path d="M14 10h6v4h-6z"/><path d="M14 18h6v4h-6z"/><path d="M7 8v12h7"/><path d="M17 14v4"/>',
     clipboard: '<rect x="6" y="4" width="12" height="17" rx="2"/><path d="M9 4V3h6v1"/><path d="M9 10h6M9 14h4"/>',
     back: '<path d="M15 18l-6-6 6-6"/>',
+    clip: '<path d="M20.5 11.5l-8.4 8.4a4.6 4.6 0 0 1-6.5-6.5l8.6-8.6a3.1 3.1 0 0 1 4.4 4.4l-8.6 8.6a1.6 1.6 0 0 1-2.2-2.2l7.9-7.9"/>',
+    camera: '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h3l2-3h6l2 3h3a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="3.6"/>',
+    barcode: '<path d="M4 5v14M7.5 5v14M11 5v9M14.5 5v14M18 5v9M20.5 5v14"/>',
+    alert: '<path d="M12 3.5l9 16H3z"/><path d="M12 9.5v4.5M12 17v.01"/>',
   };
   PP.svg = function (name, size) {
     const d = P[name] || P.shop;

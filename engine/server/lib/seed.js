@@ -4,7 +4,7 @@ const { hashSecret } = require('./auth');
 const shoptypes = require('../shoptypes');
 const { id, nowISO } = require('./util');
 
-const VERSION = 2;
+const VERSION = 3;
 
 const ALL_PERMS = {
   sales: true, returns: true, discounts: true, products: true, stock: true,
@@ -55,6 +55,7 @@ function seed({ shopName, shopType, ownerName, username, password, pin }) {
       barcodeBeep: true,
       scaleBarcodePrefix: '2',
       backupReminderDays: 7,
+      expiryAlertDays: 30,
     },
     users: [
       {
@@ -83,6 +84,7 @@ function seed({ shopName, shopType, ownerName, username, password, pin }) {
     jobs: [],
     productions: [],
     stocktakes: [],
+    batches: [],
     audit: [],
     counters: { sale: 0, purchase: 0, job: 0, production: 0, expense: 0, stocktake: 0 },
   };

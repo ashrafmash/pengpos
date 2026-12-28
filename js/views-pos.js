@@ -77,6 +77,43 @@
   }
   const r2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 
+  // a scanned or typed code goes through the same door: find the item, warn if
+  // the batch it would sell has gone off, then put it in the cart
+  async function handleCode(raw) {
+    const code = String(raw || '').trim();
+    if (!code) return;
+    let p = state.products.find((x) => x.barcode === code || x.sku === code);
+    if (!p) {
+      try {
+        const r = await PP.get('/api/products/barcode/' + encodeURIComponent(code));
+        p = r.product;
+      } catch (e) {
+        p = null;
+      }
+    }
+    const qi = $('#q');
+    if (!p) {
+      PP.toast('مفيش صنف بالباركود: ' + code, 'warn');
+      if (qi) {
+        qi.value = code;
+        state.q = code;
+        renderGrid();
+      }
+      return;
+    }
+    if (p.expiryHint && p.expiryHint.days != null && p.expiryHint.days < 0) {
+      PP.toast('تحذير: ' + p.name + ' فيه تشغيلة منتهية (' + p.expiryHint.expiry + ')', 'err');
+    }
+    if (WEIGHT_UNITS.includes(p.baseUnit) && PP.mod('weight')) askQty(p);
+    else addProduct(p, p.baseUnit, 1);
+    if (qi) {
+      qi.value = '';
+      state.q = '';
+      renderGrid();
+    }
+  }
+  PP.posScanCode = handleCode;
+
   function addProduct(p, unitName, qty) {
     const units = productUnits(p);
     const u = units.find((x) => x.name === unitName) || units[0];
@@ -97,6 +134,8 @@
         stock: p.stock,
         isService: !!p.isService,
         baseUnit: p.baseUnit,
+        expiry: p.expiryHint ? p.expiryHint.expiry : null,
+        expiryDays: p.expiryHint ? p.expiryHint.days : null,
       });
     }
     saveCart();
@@ -133,7 +172,11 @@
     const price = unitPrice(p, p.baseUnit, state.tier);
     return `<div class="prod ${low ? 'low' : ''}" data-id="${p.id}">
       ${inCart ? `<span class="qty-badge">${PP.qty(inCart)}</span>` : ''}
-      <div><div class="nm">${PP.esc(p.name)}</div></div>
+      <div><div class="nm">${PP.esc(p.name)}</div>${
+        p.expiryHint && p.expiryHint.expiry && p.expiryHint.days != null && p.expiryHint.days <= 30
+          ? `<div class="st" style="color:${p.expiryHint.days < 0 ? 'var(--danger)' : 'var(--warn, #b45309)'}">${p.expiryHint.days < 0 ? 'منتهي' : 'صلاحية'} ${PP.esc(p.expiryHint.expiry)}</div>`
+          : ''
+      }</div>
       <div>
         <div class="pr">${PP.money(price)} <span class="small muted">/ ${PP.esc(p.baseUnit)}</span></div>
         <div class="st">${p.isService ? 'خدمة' : 'متاح: ' + PP.qty(p.stock) + ' ' + PP.esc(p.baseUnit)}</div>
@@ -184,7 +227,11 @@
                   .join('')}</select>`
               : `<span class="sub">${PP.esc(l.unit)} × ${PP.money(l.price)}</span>`;
           return `<div class="cline">
-          <div><div class="nm">${PP.esc(l.name)}</div>${unitSel}</div>
+          <div><div class="nm">${PP.esc(l.name)}</div>${unitSel}${
+            l.expiry && l.expiryDays != null && l.expiryDays <= 30
+              ? `<div class="small" style="color:${l.expiryDays < 0 ? 'var(--danger)' : 'var(--warn, #b45309)'}">${l.expiryDays < 0 ? 'منتهي' : 'صلاحية'} ${PP.esc(l.expiry)}</div>`
+              : ''
+          }</div>
           <div><input class="qtyIn" data-i="${i}" type="number" step="0.001" min="0" value="${l.qty}"></div>
           <div class="tot">${PP.money(l.qty * l.price - (l.discount || 0))}</div>
           <div><button class="del" data-i="${i}">×</button></div>
@@ -250,6 +297,7 @@
       <section class="pos-products">
         <div class="pos-search">
           <input class="input" id="q" placeholder="ابحث بالاسم أو امسح الباركود… (F2)" autocomplete="off">
+          <button class="btn ghost" id="scanBtn" title="امسح الباركود بكاميرا الموبايل">${PP.svg('barcode', 20)}</button>
           <button class="btn ghost" id="newProdQuick" title="صنف جديد">+</button>
         </div>
         <div class="cats" id="cats"></div>
@@ -324,11 +372,7 @@
         if (!val) return;
         const exact = state.products.find((p) => p.barcode === val || p.sku === val);
         if (exact) {
-          if (WEIGHT_UNITS.includes(exact.baseUnit) && PP.mod('weight')) askQty(exact);
-          else addProduct(exact, exact.baseUnit, 1);
-          q.value = '';
-          state.q = '';
-          renderGrid();
+          handleCode(val);
           return;
         }
         const list = filtered();
@@ -337,9 +381,17 @@
           q.value = '';
           state.q = '';
           renderGrid();
+        } else if (!list.length) {
+          handleCode(val);
         }
       }
     });
+    const scanBtn = $('#scanBtn');
+    if (scanBtn)
+      scanBtn.onclick = async () => {
+        const code = await PP.barcode.scan({ title: 'امسح باركود الصنف' });
+        if (code) handleCode(code);
+      };
 
     const posEl = $('.pos');
     const setSheet = (open) => {
@@ -583,7 +635,18 @@
             await loadData();
             renderGrid();
             renderCart();
+            // on a phone the cart sheet was covering the screen; after a sale it closes
+            const posEl = document.querySelector('.pos');
+            if (posEl) posEl.classList.remove('cart-open');
+            document.body.classList.remove('sheet-open');
             PP.state.lastSale = res.sale;
+            // a sale can empty a batch that was about to go off: refresh the alert
+            PP.get('/api/me')
+              .then((me) => {
+                PP.state.me = me;
+                if (PP.updateExpiryPill) PP.updateExpiryPill(me);
+              })
+              .catch(() => {});
             const mode = (PP.state.settings && PP.state.settings.printMode) || 'screen';
             if (mode === 'screen') showReceipt(res.sale.id);
             else if (PP.state.settings.printReceiptAutomatically) PP.openPrint('/print/receipt/' + res.sale.id);

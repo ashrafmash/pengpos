@@ -1,7 +1,7 @@
 'use strict';
 
 const { ApiError } = require('./router');
-const { r2, num, id, nowISO } = require('./util');
+const { r2, num, id, nowISO, daysToExpiry, localDay } = require('./util');
 const shoptypes = require('../shoptypes');
 
 function modulesOf(db) {
@@ -113,11 +113,92 @@ function assertComponents(db, product, qty) {
 
 // ---------- stock ----------
 
-function stockMove(db, product, qtyBase, type, ref, note, user) {
+// ---------- batches / expiry ----------
+// A batch is one delivery of one product with its own expiry date and its own
+// remaining quantity. The product's own stock stays the single truth for how
+// much is on the shelf; batches are the sub-ledger that says which of it goes
+// off first. Sum(batches) can be less than stock only for products that do not
+// track expiry, and the expiry screen shows any difference as "without a date".
+
+function batchList(db, productId) {
+  return (db.batches || []).filter((b) => b.productId === productId && num(b.qty) > 0);
+}
+
+// nearest expiry first; a batch with no date goes last
+function fefoSort(a, b) {
+  const ea = a.expiry || '9999-12-31';
+  const eb = b.expiry || '9999-12-31';
+  if (ea !== eb) return ea < eb ? -1 : 1;
+  return String(a.receivedAt || '') < String(b.receivedAt || '') ? -1 : 1;
+}
+
+function addBatch(db, product, b, user) {
+  if (!Array.isArray(db.batches)) db.batches = [];
+  if (!(num(b.qty) > 0)) return null;
+  const rec = {
+    id: id('b'),
+    productId: product.id,
+    productName: product.name,
+    batchNo: String(b.batchNo == null ? '' : b.batchNo).trim().slice(0, 40),
+    expiry: b.expiry || null,
+    qty: r2(num(b.qty)),
+    cost: r2(num(b.cost, product.cost)),
+    receivedAt: nowISO(),
+    ref: b.ref || '',
+    note: String(b.note || '').slice(0, 200),
+    userId: user ? user.id : null,
+  };
+  db.batches.unshift(rec);
+  return rec;
+}
+
+// takes qtyBase out of the batches, nearest expiry first; returns what it took
+function consumeBatches(db, product, qtyBase) {
+  let need = r2(num(qtyBase));
+  const taken = [];
+  if (!(need > 0)) return taken;
+  for (const b of batchList(db, product.id).sort(fefoSort)) {
+    if (need <= 0) break;
+    const take = Math.min(num(b.qty), need);
+    if (!(take > 0)) continue;
+    b.qty = r2(num(b.qty) - take);
+    need = r2(need - take);
+    taken.push({ batchId: b.id, batchNo: b.batchNo, expiry: b.expiry, qty: r2(take), cost: r2(num(b.cost)) });
+  }
+  return taken;
+}
+
+function restoreBatch(db, product, alloc, ref, user) {
+  const b = (db.batches || []).find((x) => x.id === alloc.batchId);
+  if (b) {
+    b.qty = r2(num(b.qty) + num(alloc.qty));
+    return b;
+  }
+  return addBatch(db, product, { qty: alloc.qty, cost: alloc.cost, batchNo: alloc.batchNo, expiry: alloc.expiry, ref: ref, note: 'مرتجع' }, user);
+}
+
+function batchTotal(db, productId) {
+  return r2(batchList(db, productId).reduce((s, b) => s + num(b.qty), 0));
+}
+
+function nearestBatch(db, productId) {
+  return batchList(db, productId).sort(fefoSort)[0] || null;
+}
+
+function tracksExpiry(db, product) {
+  return !!product.tracksExpiry || batchList(db, product.id).length > 0;
+}
+
+// Every stock change goes through here, so the batch ledger can never drift
+// away from the stock: a sale takes the nearest expiry first, a delivery adds
+// its own batch, and anything that arrives without a date is kept as a batch
+// with no date instead of being quietly lost.
+function stockMove(db, product, qtyBase, type, ref, note, user, opts) {
   const before = num(product.stock);
   const after = r2(before + qtyBase);
   product.stock = after;
-  db.stockMoves.unshift({
+  const o = opts || {};
+  const move = {
     id: id('m'),
     at: nowISO(),
     productId: product.id,
@@ -129,8 +210,36 @@ function stockMove(db, product, qtyBase, type, ref, note, user) {
     ref: ref || '',
     note: note || '',
     userId: user ? user.id : null,
-  });
+  };
+  const q = r2(num(qtyBase));
+  if (q < 0 && tracksExpiry(db, product)) {
+    move.batches = consumeBatches(db, product, -q);
+    if (move.batches.length) {
+      move.batchNo = move.batches[0].batchNo;
+      move.expiry = move.batches[0].expiry;
+    }
+  } else if (q > 0 && o.batch) {
+    const b = addBatch(db, product, Object.assign({ ref: ref || '', cost: product.cost }, o.batch), user);
+    if (b) {
+      move.batchId = b.id;
+      move.batchNo = b.batchNo;
+      move.expiry = b.expiry;
+    }
+  } else if (q > 0 && o.restore) {
+    for (const a of o.restore) restoreBatch(db, product, a, ref, user);
+    if (o.restore.length) {
+      move.batchNo = o.restore[0].batchNo;
+      move.expiry = o.restore[0].expiry;
+    }
+  } else if (q > 0 && product.tracksExpiry) {
+    // opening stock, production output, a stocktake increase: it is real stock
+    // but nobody said when it expires, so it sits in a batch with no date
+    const b = addBatch(db, product, { qty: q, cost: product.cost, batchNo: '', expiry: null, ref: ref || '', note: o.note || 'بدون تاريخ صلاحية' }, user);
+    if (b) move.batchId = b.id;
+  }
+  db.stockMoves.unshift(move);
   if (db.stockMoves.length > 20000) db.stockMoves.length = 20000;
+  return move;
 }
 
 function assertStock(db, product, qtyBase) {
@@ -210,7 +319,11 @@ function applySaleStock(db, sale, dir, user) {
     if (!p) continue;
     const delta = r2(dir * l.baseQty);
     if (delta < 0) assertStock(db, p, delta);
-    stockMove(db, p, delta, dir < 0 ? 'sale' : 'return', sale.no, '', user);
+    const back = dir > 0 && Array.isArray(l.batches) && l.batches.length ? { restore: l.batches } : null;
+    const mv = stockMove(db, p, delta, dir < 0 ? 'sale' : 'return', sale.no, '', user, back);
+    // what went out, batch by batch, stays on the invoice line so the receipt
+    // and a later return both know which delivery it came from
+    if (mv && mv.batches && mv.batches.length) l.batches = mv.batches;
   }
 }
 
@@ -367,6 +480,17 @@ function returnSale(db, user, saleId, payload) {
     if (q <= 0) continue;
     const unitPrice = src.qty > 0 ? src.total / src.qty : 0;
     const srcProduct = byId(db.products, src.productId);
+    const share = src.qty > 0 ? q / src.qty : 0;
+    let left = q;
+    const backBatches = [];
+    for (const a of src.batches || []) {
+      if (left <= 0) break;
+      const take = r2(Math.min(left, num(a.qty) * share));
+      if (!(take > 0)) continue;
+      backBatches.push({ batchId: a.batchId, batchNo: a.batchNo, expiry: a.expiry, qty: take, cost: a.cost });
+      left = r2(left - take);
+    }
+    if (left > 0 && backBatches.length) backBatches[backBatches.length - 1].qty = r2(backBatches[backBatches.length - 1].qty + left);
     lines.push({
       productId: src.productId,
       name: src.name,
@@ -382,6 +506,7 @@ function returnSale(db, user, saleId, payload) {
       isService: src.isService,
       isComposite: !!src.isComposite,
       components: src.isComposite && srcProduct ? expandComponents(db, srcProduct, q, 0) : null,
+      batches: backBatches,
     });
   }
   if (!lines.length) throw new ApiError(400, 'مفيش كميات للاسترجاع');
@@ -465,6 +590,7 @@ function createPurchase(db, user, payload) {
     const q = num(raw.qty);
     if (q <= 0) throw new ApiError(400, `الكمية غلط: ${p.name}`);
     const cost = r2(num(raw.cost));
+    const expiry = /^\d{4}-\d{2}-\d{2}$/.test(String(raw.expiry || '')) ? String(raw.expiry) : null;
     return {
       productId: p.id,
       name: p.name,
@@ -474,6 +600,8 @@ function createPurchase(db, user, payload) {
       baseQty: r2(q * u.factor),
       cost,
       total: r2(q * cost),
+      batchNo: String(raw.batchNo == null ? '' : raw.batchNo).trim().slice(0, 40),
+      expiry,
     };
   });
   const total = r2(lines.reduce((s, l) => s + l.total, 0));
@@ -497,7 +625,8 @@ function createPurchase(db, user, payload) {
   for (const l of lines) {
     const p = byId(db.products, l.productId);
     if (!p) continue;
-    stockMove(db, p, l.baseQty, 'purchase', purchase.no, '', user);
+    const batch = p.tracksExpiry || l.expiry || l.batchNo ? { qty: l.baseQty, cost: l.cost, batchNo: l.batchNo, expiry: l.expiry } : null;
+    stockMove(db, p, l.baseQty, 'purchase', purchase.no, '', user, batch ? { batch } : null);
     // moving average cost per base unit
     if (!p.isService && l.baseQty > 0) {
       const oldQty = Math.max(0, num(p.stock) - l.baseQty);
@@ -724,6 +853,13 @@ function closeSession(db, user, payload) {
 
 module.exports = {
   byId,
+  batchList,
+  batchTotal,
+  nearestBatch,
+  addBatch,
+  consumeBatches,
+  daysToExpiry,
+  localDay,
   expandComponents,
   compositeCost,
   assertComponents,

@@ -59,6 +59,23 @@ function str(v, max = 200) {
   return String(v == null ? '' : v).trim().slice(0, max);
 }
 
+// local calendar day as YYYY-MM-DD (the shop's own date, not UTC)
+function localDay(d) {
+  const x = d ? new Date(d) : new Date();
+  return `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, '0')}-${String(x.getDate()).padStart(2, '0')}`;
+}
+
+// days left until an expiry date; negative means it has already passed
+function daysToExpiry(expiry) {
+  if (!expiry) return null;
+  const [y, m, d] = String(expiry).split('-').map(Number);
+  if (!y || !m || !d) return null;
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const exp = new Date(y, m - 1, d, 23, 59, 59, 999).getTime();
+  return Math.round((exp - today) / 86400000);
+}
+
 function categorySubtree(categories, id) {
   const ids = new Set([id]);
   let changed = true;
@@ -74,4 +91,4 @@ function categorySubtree(categories, id) {
   return ids;
 }
 
-module.exports = { categorySubtree, r2, num, id, nowISO, dayKey, dayStart, dayEnd, money, qty, clamp, str };
+module.exports = { categorySubtree, r2, num, id, nowISO, dayKey, dayStart, dayEnd, money, qty, clamp, str, localDay, daysToExpiry };

@@ -261,6 +261,7 @@ function register(r) {
         cost: r2(num(p.cost)),
         value: r2(num(p.stock) * num(p.cost)),
         low: num(p.stock) <= (p.minStock != null ? num(p.minStock) : num(ctx.db.settings.lowStockDefault)),
+        tracksExpiry: !!p.tracksExpiry,
       }))
       .filter((x) => !onlyLow || x.low);
     const totalValue = r2(rows.reduce((s, x) => s + x.value, 0));

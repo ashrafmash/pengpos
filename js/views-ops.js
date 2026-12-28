@@ -179,11 +179,12 @@
       .map(
         (p) => `<tr><td><b>${PP.esc(p.no)}</b></td><td class="small">${PP.dt(p.at)}</td><td>${PP.esc(p.supplierName || '—')}</td>
       <td class="num money">${PP.money(p.total)}</td><td class="num">${PP.money(p.paid)}</td><td class="num">${p.due ? PP.money(p.due) : ''}</td>
-      <td><button class="btn sm ghost" data-p="${p.id}">تفاصيل</button></td></tr>`
+      <td style="white-space:nowrap">${PP.attach.btn(p, 'purchase', p.id)} <button class="btn sm ghost" data-p="${p.id}">تفاصيل</button></td></tr>`
       )
       .join('') || '<tr><td colspan="7"><div class="empty">مفيش مشتريات</div></td></tr>'}
     </tbody></table></div>`;
 
+    PP.attach.wire(host);
     host.querySelector('#newP').onclick = () => purchaseForm(prod.products, sup.suppliers);
     $$('[data-p]', host).forEach((b) => (b.onclick = () => {
       const p = res.purchases.find((x) => x.id === b.dataset.p);
@@ -191,11 +192,16 @@
         title: 'أمر شراء ' + p.no,
         wide: true,
         body: `<div class="kv" style="margin-bottom:10px"><dt>المورد</dt><dd>${PP.esc(p.supplierName || '—')}</dd><dt>التاريخ</dt><dd>${PP.dt(p.at)}</dd></div>
-        <div class="table-wrap"><table class="tbl"><thead><tr><th>الصنف</th><th class="num">كمية</th><th class="num">تكلفة</th><th class="num">إجمالي</th></tr></thead><tbody>
-        ${p.lines.map((l) => `<tr><td>${PP.esc(l.name)} <span class="small muted">${PP.esc(l.unit)}</span></td><td class="num">${PP.qty(l.qty)}</td><td class="num">${PP.money(l.cost)}</td><td class="num">${PP.money(l.total)}</td></tr>`).join('')}
+        <div class="table-wrap"><table class="tbl"><thead><tr><th>الصنف</th><th class="num">كمية</th><th class="num">تكلفة</th><th class="num">إجمالي</th><th>تشغيلة / صلاحية</th></tr></thead><tbody>
+        ${p.lines.map((l) => `<tr><td>${PP.esc(l.name)} <span class="small muted">${PP.esc(l.unit)}</span></td><td class="num">${PP.qty(l.qty)}</td><td class="num">${PP.money(l.cost)}</td><td class="num">${PP.money(l.total)}</td><td class="small">${l.batchNo || l.expiry ? PP.esc(l.batchNo || '—') + (l.expiry ? ' · ' + PP.esc(l.expiry) : '') : '—'}</td></tr>`).join('')}
         </tbody></table></div>
-        <div class="sumrow total" style="margin-top:10px"><span>الإجمالي</span><span>${PP.money(p.total)}</span></div>`,
-        footer: `<button class="btn ghost" data-close>إغلاق</button>`,
+        <div class="sumrow total" style="margin-top:10px"><span>الإجمالي</span><span>${PP.money(p.total)}</span></div>
+        <div class="hint">ورقة المورد (صورة أو PDF) بتتحفظ مع أمر الشراء وتنزل جوه النسخة الاحتياطية.</div>`,
+        footer: `<button class="btn" id="pAtt">${PP.svg('clip', 15)} المرفقات (${PP.attach.count(p)})</button><button class="btn ghost" data-close>إغلاق</button>`,
+        onOpen: (mm) => {
+          mm.root.querySelector('#pAtt').onclick = () =>
+            PP.attach.open('purchase', p.id, { title: 'مرفقات أمر الشراء ' + p.no, onChange: (n) => (mm.root.querySelector('#pAtt').innerHTML = PP.svg('clip', 15) + ' المرفقات (' + n + ')') });
+        },
       });
     }));
   }
@@ -216,16 +222,21 @@
           <input class="input" id="pCost" type="number" step="0.01" value="0" style="width:110px" placeholder="تكلفة">
           <button class="btn" id="addLine">ضيف</button>
         </div>
+        <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">
+          <input class="input" id="pBatch" placeholder="رقم التشغيلة (اختياري)" style="flex:1;min-width:130px">
+          <input class="input" id="pExpiry" type="date" style="flex:1;min-width:140px" title="تاريخ الصلاحية">
+        </div>
+        <div class="hint">لو الصنف بيتتبع الصلاحية، اكتب تاريخ التشغيلة هنا — البيع هيسحب الأقرب انتهاءً الأول.</div>
       </div>
-      <div class="table-wrap"><table class="tbl"><thead><tr><th>الصنف</th><th class="num">كمية</th><th class="num">تكلفة</th><th class="num">إجمالي</th><th></th></tr></thead><tbody id="plines"></tbody></table></div>
+      <div class="table-wrap"><table class="tbl"><thead><tr><th>الصنف</th><th class="num">كمية</th><th class="num">تكلفة</th><th class="num">إجمالي</th><th>تشغيلة / صلاحية</th><th></th></tr></thead><tbody id="plines"></tbody></table></div>
       <div class="sumrow total"><span>إجمالي الأمر</span><span id="pTotal">0.00</span></div>
       <div class="field" style="margin-top:8px"><label>المدفوع للمورد دلوقتي</label><input class="input" id="pPaid" type="number" step="0.01" value="0"></div>`,
       footer: `<button class="btn ok" id="saveP">حفظ أمر الشراء</button><button class="btn ghost" data-close>إلغاء</button>`,
       onOpen: (mm) => {
         const draw = () => {
           mm.body.querySelector('#plines').innerHTML = lines
-            .map((l, i) => `<tr><td>${PP.esc(l.name)} <span class="small muted">${PP.esc(l.unit)}</span></td><td class="num">${PP.qty(l.qty)}</td><td class="num">${PP.money(l.cost)}</td><td class="num">${PP.money(l.qty * l.cost)}</td><td><button class="btn sm ghost" data-x="${i}">×</button></td></tr>`)
-            .join('') || '<tr><td colspan="5"><div class="empty">ضيف أصناف</div></td></tr>';
+            .map((l, i) => `<tr><td>${PP.esc(l.name)} <span class="small muted">${PP.esc(l.unit)}</span></td><td class="num">${PP.qty(l.qty)}</td><td class="num">${PP.money(l.cost)}</td><td class="num">${PP.money(l.qty * l.cost)}</td><td class="small">${l.batchNo || l.expiry ? PP.esc(l.batchNo || '—') + (l.expiry ? ' · ' + PP.esc(l.expiry) : '') : '—'}</td><td><button class="btn sm ghost" data-x="${i}">×</button></td></tr>`)
+            .join('') || '<tr><td colspan="6"><div class="empty">ضيف أصناف</div></td></tr>';
           const total = lines.reduce((s, l) => s + l.qty * l.cost, 0);
           mm.body.querySelector('#pTotal').textContent = PP.money(total) + ' ' + PP.currency();
           mm.body.querySelector('#pPaid').value = total.toFixed(2);
@@ -244,7 +255,11 @@
           const q = Number(mm.body.querySelector('#pQty').value) || 0;
           const c = Number(mm.body.querySelector('#pCost').value) || 0;
           if (!p || q <= 0) return PP.toast('اختار صنف وكمية', 'warn');
-          lines.push({ productId: p.id, name: p.name, unit: p.baseUnit, qty: q, cost: c });
+          const batchNo = (mm.body.querySelector('#pBatch').value || '').trim();
+          const expiry = mm.body.querySelector('#pExpiry').value || '';
+          lines.push({ productId: p.id, name: p.name, unit: p.baseUnit, qty: q, cost: c, batchNo: batchNo, expiry: expiry });
+          mm.body.querySelector('#pBatch').value = '';
+          mm.body.querySelector('#pExpiry').value = '';
           draw();
         };
         mm.root.querySelector('#saveP').onclick = async () => {
@@ -277,7 +292,7 @@
       .map(
         (s) => `<tr><td><b>${PP.esc(s.name)}</b></td><td dir="ltr" style="text-align:right">${PP.esc(s.phone || '')}</td>
       <td class="num money" style="color:${Number(s.balance) > 0 ? 'var(--danger)' : 'inherit'}">${PP.money(s.balance)}</td>
-      <td style="white-space:nowrap">${Number(s.balance) > 0 ? `<button class="btn sm ok" data-pay="${s.id}">سداد</button>` : ''}<button class="btn sm ghost" data-edit="${s.id}">تعديل</button></td></tr>`
+      <td style="white-space:nowrap">${Number(s.balance) > 0 ? `<button class="btn sm ok" data-pay="${s.id}">سداد</button>` : ''}<button class="btn sm ghost" data-pays="${s.id}">مدفوعات</button><button class="btn sm ghost" data-edit="${s.id}">تعديل</button></td></tr>`
       )
       .join('') || '<tr><td colspan="4"><div class="empty">مفيش موردين</div></td></tr>'}
     </tbody></table></div>`;
@@ -299,6 +314,26 @@
         },
       });
     };
+    // every payment to a supplier can carry the transfer receipt / cheque photo
+    const payments = async (s) => {
+      const r = await PP.get('/api/suppliers/' + s.id);
+      const rows = (r.payments || [])
+        .map(
+          (p) => `<tr><td class="small">${PP.dt(p.at)}</td><td class="num money">${PP.money(p.amount)}</td><td class="small">${PP.esc(p.note || '')}</td>
+          <td style="white-space:nowrap">${PP.attach.btn(p, 'supplierPayment', p.id)}</td></tr>`
+        )
+        .join('');
+      const m = PP.modal({
+        title: 'مدفوعات ' + s.name,
+        wide: true,
+        body: rows
+          ? `<div class="table-wrap"><table class="tbl"><thead><tr><th>التاريخ</th><th class="num">المبلغ</th><th>ملاحظات</th><th>مرفقات</th></tr></thead><tbody>${rows}</tbody></table></div>`
+          : '<div class="empty">مفيش مدفوعات مسجلة للمورد ده</div>',
+        footer: `<button class="btn ghost" data-close>إغلاق</button>`,
+      });
+      PP.attach.wire(m.root);
+    };
+    $$('[data-pays]', host).forEach((b) => (b.onclick = () => payments(res.suppliers.find((x) => x.id === b.dataset.pays))));
     host.querySelector('#addS').onclick = () => form(null);
     $$('[data-edit]', host).forEach((b) => (b.onclick = () => form(res.suppliers.find((x) => x.id === b.dataset.edit))));
     $$('[data-pay]', host).forEach((b) => (b.onclick = async () => {
@@ -328,11 +363,12 @@
     ${res.expenses
       .map(
         (e) => `<tr><td class="small">${PP.dt(e.at)}</td><td><span class="tag">${PP.esc(e.category)}</span></td><td class="num money">${PP.money(e.amount)}</td><td class="small">${PP.esc(e.note || '')}</td><td class="small">${PP.esc(e.userName || '')}</td>
-      <td>${PP.state.user.role === 'owner' ? `<button class="btn sm ghost" data-del="${e.id}">حذف</button>` : ''}</td></tr>`
+      <td style="white-space:nowrap">${PP.attach.btn(e, 'expense', e.id)}${PP.state.user.role === 'owner' ? ` <button class="btn sm ghost" data-del="${e.id}">حذف</button>` : ''}</td></tr>`
       )
       .join('') || '<tr><td colspan="6"><div class="empty">مفيش مصروفات</div></td></tr>'}
     </tbody></table></div>`;
 
+    PP.attach.wire(host);
     host.querySelector('#addE').onclick = async () => {
       const cats = ['إيجار', 'كهرباء ومياه', 'مرتبات', 'نقل', 'صيانة', 'أكياس وتغليف', 'مصروفات عامة'];
       await PP.formModal({

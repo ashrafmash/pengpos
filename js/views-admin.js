@@ -59,6 +59,7 @@
         <div class="field"><label style="display:flex;gap:8px;align-items:center;color:var(--ink)"><input type="checkbox" id="cashDisc" ${s.cashierCanDiscount ? 'checked' : ''}> السماح للكاشير بالخصم</label></div>
         <div class="field"><label>أقصى خصم للكاشير %</label><input class="input" id="maxDisc" type="number" min="0" max="100" value="${s.maxDiscountPercent}"></div>
         <div class="field"><label>حد التنبيه الافتراضي للمخزون</label><input class="input" id="lowStock" type="number" step="0.001" value="${s.lowStockDefault}"></div>
+        <div class="field"><label>التنبيه قبل انتهاء الصلاحية بكام يوم</label><input class="input" id="expDays" type="number" min="1" max="365" value="${s.expiryAlertDays || 30}"><div class="hint">بيظهر تنبيه في الشريط العلوي وشاشة «الصلاحية» قبل المدة دي.</div></div>
         <button class="btn" id="saveRules">حفظ القواعد</button>
         <hr style="border:0;border-top:1px solid var(--line);margin:14px 0">
         <h3>قوائم الأسعار</h3>
@@ -102,6 +103,7 @@
         cashierCanDiscount: body.querySelector('#cashDisc').checked,
         maxDiscountPercent: Number(body.querySelector('#maxDisc').value),
         lowStockDefault: Number(body.querySelector('#lowStock').value),
+        expiryAlertDays: Number(body.querySelector('#expDays').value) || 30,
       });
       await PP.refreshMe();
       PP.toast('تم الحفظ', 'ok');
@@ -284,7 +286,8 @@
     body.innerHTML = `<div class="grid c2">
       <div class="card"><h3>نسخة احتياطية</h3>
         <div class="alert ${age && age.days > 7 ? 'warn' : 'info'}">${age ? 'آخر نسخة نزّلتها: ' + PP.dt(age.at) + ` (${age.days} يوم)` : 'ما نزّلتش نسخة احتياطية قبل كده. نزّل واحدة كل أسبوع.'}</div>
-        <p class="small muted">النسخة ملف واحد فيه كل حاجة: الأصناف، الفواتير، العملاء، المخزون، الإعدادات. احفظه على فلاشة أو جوجل درايف.</p>
+        <p class="small muted">النسخة ملف واحد فيه كل حاجة: الأصناف، الفواتير، العملاء، المخزون، الإعدادات، والتشغيلات وتواريخ الصلاحية.</p>
+        <div class="alert info">مرفقات المستندات بتنزل جوه نفس الملف — صور فواتير الموردين والمصروفات والجرد. الصور بتتصغّر وقت الإضافة، فالملف بيفضل بحجم ينفع على الموبايل.<br><b>عندك دلوقتي: ${(me.attachments && me.attachments.count) || 0} مرفق — ${PP.bytes((me.attachments && me.attachments.bytes) || 0)}</b></div>
         <button class="btn" id="dl">تنزيل نسخة احتياطية</button>
         <hr style="border:0;border-top:1px solid var(--line);margin:16px 0">
         <h3>استعادة نسخة</h3>

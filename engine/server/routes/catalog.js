@@ -1,7 +1,7 @@
 'use strict';
 
 const { ApiError, requirePerm } = require('../lib/router');
-const { id, str, num, r2, categorySubtree } = require('../lib/util');
+const { id, str, num, r2, categorySubtree, daysToExpiry } = require('../lib/util');
 const logic = require('../lib/logic');
 
 function cleanUnits(raw, fallbackName) {
@@ -38,6 +38,7 @@ function cleanProduct(b, existing) {
     stock: existing ? num(existing.stock) : 0,
     minStock: b.minStock != null && b.minStock !== '' ? r2(num(b.minStock)) : null,
     isService: !!b.isService,
+    tracksExpiry: !!b.tracksExpiry,
     active: b.active !== false,
     notes: str(b.notes, 300),
     isComposite: !!b.isComposite,
@@ -103,7 +104,14 @@ function register(r) {
       );
     }
     list = list.slice().sort((a, b) => a.name.localeCompare(b.name, 'ar'));
-    return { products: list, count: list.length };
+    // the POS warns before selling the last of a batch that has already gone off
+    const withExpiry = list.map((p) => {
+      if (!p.tracksExpiry) return p;
+      const nb = logic.nearestBatch(ctx.db, p.id);
+      if (!nb) return p;
+      return Object.assign({}, p, { expiryHint: { expiry: nb.expiry, days: daysToExpiry(nb.expiry), batchNo: nb.batchNo } });
+    });
+    return { products: withExpiry, count: list.length };
   });
 
   r.get('/api/products/barcode/:code', (ctx) => {
@@ -168,7 +176,9 @@ function register(r) {
     const delta = mode === 'set' ? r2(q - num(p.stock)) : q;
     if (delta === 0) return { product: p };
     if (delta < 0) logic.assertStock(ctx.db, p, delta);
-    logic.stockMove(ctx.db, p, delta, 'adjust', '', str(b.note, 200) || 'تسوية مخزون', ctx.user);
+    const expiry = /^\d{4}-\d{2}-\d{2}$/.test(String(b.expiry || '')) ? String(b.expiry) : null;
+    const batch = delta > 0 && (b.batchNo || expiry) ? { batch: { qty: delta, cost: p.cost, batchNo: str(b.batchNo, 40), expiry } } : null;
+    logic.stockMove(ctx.db, p, delta, 'adjust', '', str(b.note, 200) || 'تسوية مخزون', ctx.user, batch);
     ctx.store.audit(ctx.user, 'stock-adjust', `${p.name}: ${delta}`);
     ctx.store.save();
     return { product: p };

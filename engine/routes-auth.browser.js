@@ -4,7 +4,7 @@ const { ApiError } = require('../lib/router');
 const { hashSecret, verifySecret, createSession } = require('../lib/auth');
 const { seed, ALL_PERMS, CASHIER_PERMS } = require('../lib/seed');
 const shoptypes = require('../shoptypes');
-const { id, str, num, r2, nowISO } = require('../lib/util');
+const { id, str, num, r2, nowISO, daysToExpiry } = require('../lib/util');
 
 function publicUser(u) {
   const perms = u.role === 'owner' ? Object.assign({}, ALL_PERMS) : Object.assign({}, CASHIER_PERMS, u.perms || {});
@@ -131,6 +131,8 @@ function register(r) {
       shopType: shoptypes.get(db.settings.shopType),
       openSession: db.cashSessions.find((s) => !s.closedAt) || null,
       backupAge: backupAge(db),
+      expiry: expiryCounts(db),
+      attachments: attachmentTotals(db),
     };
   });
 
@@ -225,6 +227,35 @@ function register(r) {
     ctx.store.save();
     return { ok: true };
   });
+}
+
+// how many batches are past their date, and how many are close to it
+function expiryCounts(db) {
+  const days = num((db.settings && db.settings.expiryAlertDays), 30);
+  let expired = 0;
+  let soon = 0;
+  for (const b of db.batches || []) {
+    if (!(num(b.qty) > 0) || !b.expiry) continue;
+    const left = daysToExpiry(b.expiry);
+    if (left == null) continue;
+    if (left < 0) expired++;
+    else if (left <= days) soon++;
+  }
+  return { expired: expired, soon: soon, days: days };
+}
+
+function attachmentTotals(db) {
+  let count = 0;
+  let bytes = 0;
+  for (const key of ['purchases', 'expenses', 'supplierPayments', 'stocktakes']) {
+    for (const doc of db[key] || []) {
+      for (const a of doc.attachments || []) {
+        count++;
+        bytes += num(a.size);
+      }
+    }
+  }
+  return { count: count, bytes: bytes };
 }
 
 function backupAge(db) {

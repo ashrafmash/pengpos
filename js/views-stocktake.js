@@ -58,6 +58,7 @@
         ${s.blind ? '<span class="tag warn">عدّ أعمى</span>' : ''}
         <div class="spacer" style="flex:1"></div>
         <span class="badge-num">${counted} / ${s.lines.length}</span>
+        <button class="btn ghost sm" id="stAtt">${PP.svg('clip', 15)} المرفقات (${(s.attachments || []).length})</button>
         <button class="btn ghost sm" id="stPrint">طباعة</button>
         <button class="btn ghost sm" id="stXls">Excel</button>
         ${PP.state.user.role === 'owner' ? '<button class="btn ok sm" id="stApprove">اعتماد الجرد</button>' : ''}
@@ -70,7 +71,7 @@
       <button class="btn sm ghost" id="showUncounted">وريني اللي فات</button>
     </div>` : ''}
     <div class="card">
-      <div class="search" style="margin-bottom:10px"><input class="input" id="stQ" placeholder="ابحث بالاسم أو امسح الباركود… (Enter يروح للصنف)" autocomplete="off"></div>
+      <div class="search" style="margin-bottom:10px;display:flex;gap:6px"><input class="input" id="stQ" placeholder="ابحث بالاسم أو امسح الباركود… (Enter يروح للصنف)" autocomplete="off"><button class="btn ghost" id="stScan" title="امسح الباركود بالكاميرا">${PP.svg('barcode', 18)}</button></div>
       <div class="table-wrap" style="max-height:60vh"><table class="tbl"><thead><tr>
         <th>الصنف</th><th>الوحدة</th>${blind ? '' : '<th class="num">كمية النظام</th>'}<th class="num">المعدود</th>${blind ? '' : '<th class="num">الفرق</th>'}
       </tr></thead><tbody id="stRows"></tbody></table></div>
@@ -148,6 +149,22 @@
       st.onlyUncounted = true;
       draw();
     };
+    const stAtt = body.querySelector('#stAtt');
+    if (stAtt)
+      stAtt.onclick = () =>
+        PP.attach.open('stocktake', s.id, {
+          title: 'مرفقات جرد ' + s.no,
+          onChange: (n) => (stAtt.innerHTML = PP.svg('clip', 15) + ' المرفقات (' + n + ')'),
+        });
+    const stScan = body.querySelector('#stScan');
+    if (stScan)
+      stScan.onclick = async () => {
+        const code = await PP.barcode.scan({ title: 'امسح باركود الصنف' });
+        if (!code) return;
+        const q = body.querySelector('#stQ');
+        q.value = code;
+        q.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      };
     body.querySelector('#stPrint').onclick = () => PP.openPrint('/print/stocktake/' + s.id);
     body.querySelector('#stXls').onclick = () => PP.download('/api/stocktakes/' + s.id + '/xlsx');
     const ap = body.querySelector('#stApprove');

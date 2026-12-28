@@ -26,7 +26,7 @@
   }
 
   function newProduct(existing, categories, products) {
-    const p = existing || { name: '', sku: '', barcode: '', categoryId: '', units: [{ name: 'قطعة', factor: 1, price: 0 }], cost: 0, minStock: '', wholesalePrice: '', isService: false, notes: '', recipe: [] };
+    const p = existing || { name: '', sku: '', barcode: '', categoryId: '', units: [{ name: 'قطعة', factor: 1, price: 0 }], cost: 0, minStock: '', wholesalePrice: '', isService: false, tracksExpiry: false, notes: '', recipe: [] };
     const compProducts = products.filter((x) => x.id !== p.id);
     const unitOptions = (prod, sel) => {
       const us = (prod && prod.units) || [];
@@ -56,7 +56,13 @@
           .join('')}</select></div>
       </div>
       <div class="grid c2">
-        <div class="field"><label>الباركود</label><input class="input" id="pBarcode" value="${PP.esc(p.barcode || '')}" dir="ltr" style="text-align:left"></div>
+        <div class="field"><label>الباركود</label>
+          <div style="display:flex;gap:6px">
+            <input class="input" id="pBarcode" value="${PP.esc(p.barcode || '')}" dir="ltr" style="text-align:left">
+            <button class="btn ghost" type="button" id="pBarcodeScan" title="امسح الباركود بالكاميرا">${PP.svg('barcode', 18)}</button>
+          </div>
+          <div class="hint">امسح باركود العلبة بكاميرا الموبايل بدل ما تكتبه.</div>
+        </div>
         <div class="field"><label>كود داخلي (SKU)</label><input class="input" id="pSku" value="${PP.esc(p.sku || '')}" dir="ltr" style="text-align:left"></div>
       </div>
       <div class="grid c2">
@@ -70,7 +76,11 @@
         </div>
         <div class="hint">سعر «${PP.esc((PP.state.settings.priceLists || [{}])[0].name || 'قطاعي')}» هو الأساس، وأي قائمة تسيبها فاضية تاخد نفس السعر.</div>
       </div>
-      <div class="field"><label style="display:flex;gap:8px;align-items:center;color:var(--ink)"><input type="checkbox" id="pService" ${p.isService ? 'checked' : ''}> صنف خدمة (مش بيتأثر بالمخزون)</label></div>
+      <div class="grid c2">
+        <div class="field"><label style="display:flex;gap:8px;align-items:center;color:var(--ink)"><input type="checkbox" id="pService" ${p.isService ? 'checked' : ''}> صنف خدمة (مش بيتأثر بالمخزون)</label></div>
+        <div class="field"><label style="display:flex;gap:8px;align-items:center;color:var(--ink)"><input type="checkbox" id="pTrack" ${p.tracksExpiry ? 'checked' : ''}> بيتتبع الصلاحية والتشغيلات</label>
+          <div class="hint">للألبان والجبن والأدوية والأعلاف. البيع بيسحب الأقرب انتهاءً الأول.</div></div>
+      </div>
       <div class="field"><label>الوحدات والأسعار</label>
         <table class="tbl" id="unitsTbl"><thead><tr><th>الوحدة</th><th>معامل التحويل</th><th>السعر</th><th></th></tr></thead><tbody>${unitRows(p.units)}</tbody></table>
         <button class="btn sm ghost" type="button" id="addUnit" style="margin-top:6px">+ ضيف وحدة</button>
@@ -86,6 +96,12 @@
       <div class="field"><label>ملاحظات</label><input class="input" id="pNotes" value="${PP.esc(p.notes || '')}"></div>`,
       footer: `<button class="btn" id="saveP">حفظ</button><button class="btn ghost" data-close>إلغاء</button>`,
       onOpen: (mm) => {
+        const scanBtn = mm.body.querySelector('#pBarcodeScan');
+        if (scanBtn)
+          scanBtn.onclick = async () => {
+            const code = await PP.barcode.scan({ title: 'امسح باركود الصنف' });
+            if (code) mm.body.querySelector('#pBarcode').value = code;
+          };
         const tbody = mm.body.querySelector('#unitsTbl tbody');
         mm.body.querySelector('#addUnit').onclick = () => {
           const tr = document.createElement('tr');
@@ -187,6 +203,7 @@
                 return out;
               })(),
               isService: mm.body.querySelector('#pService').checked,
+              tracksExpiry: mm.body.querySelector('#pTrack').checked,
               units,
               notes: mm.body.querySelector('#pNotes').value,
             };
@@ -257,7 +274,7 @@
           const low = !p.isService && Number(p.stock) <= min;
           return `<tr>
           <td><b>${PP.esc(p.name)}</b>${p.barcode ? `<div class="small muted" dir="ltr" style="text-align:right">${PP.esc(p.barcode)}</div>` : ''}</td>
-          <td>${PP.esc(PP.catPath(categories, p.categoryId))}${p.isComposite ? ' <span class="tag info">مركّب</span>' : ''}</td>
+          <td>${PP.esc(PP.catPath(categories, p.categoryId))}${p.isComposite ? ' <span class="tag info">مركّب</span>' : ''}${p.tracksExpiry ? ' <span class="tag warn">صلاحية</span>' : ''}</td>
           <td>${PP.esc(p.baseUnit)}</td>
           <td class="num money">${PP.money(p.price)}</td>
           <td class="num">${PP.money(p.cost)}<div class="small muted">متوسط</div></td>
@@ -587,13 +604,18 @@
     };
     $$('[data-adj]', host).forEach((b) => (b.onclick = async () => {
       const item = res.stock.find((x) => x.id === b.dataset.adj);
+      const fields = [
+        { name: 'mode', label: 'نوع التسوية', type: 'select', value: 'add', options: [{ value: 'add', label: 'إضافة / خصم كمية' }, { value: 'set', label: 'تعيين الرصيد الفعلي' }] },
+        { name: 'qty', label: 'الكمية', type: 'number', value: item.stock, step: '0.001' },
+      ];
+      if (item.tracksExpiry) {
+        fields.push({ name: 'batchNo', label: 'رقم التشغيلة (اختياري)', value: '', hint: 'للإضافة بس — الخصم بيسحب الأقرب انتهاءً الأول.' });
+        fields.push({ name: 'expiry', label: 'تاريخ الصلاحية (للإضافة)', type: 'date', value: '' });
+      }
+      fields.push({ name: 'note', label: 'السبب', value: '' });
       PP.formModal({
         title: 'تسوية مخزون — ' + item.name,
-        fields: [
-          { name: 'mode', label: 'نوع التسوية', type: 'select', value: 'add', options: [{ value: 'add', label: 'إضافة / خصم كمية' }, { value: 'set', label: 'تعيين الرصيد الفعلي' }] },
-          { name: 'qty', label: 'الكمية', type: 'number', value: item.stock, step: '0.001' },
-          { name: 'note', label: 'السبب', value: '' },
-        ],
+        fields: fields,
         onSubmit: async (v) => {
           await PP.post('/api/products/' + item.id + '/adjust', v);
           PP.toast('تم التسوية', 'ok');

@@ -41,6 +41,15 @@
 
   PP.currency = () => (PP.state.settings && PP.state.settings.currency) || 'ج.م';
 
+  PP.bytes = function (n) {
+    const v = Number(n) || 0;
+    if (v < 1024) return v + ' بايت';
+    if (v < 1024 * 1024) return Math.round(v / 1024) + ' كيلو';
+    return (Math.round((v / (1024 * 1024)) * 10) / 10) + ' ميجا';
+  };
+
+  PP.todayStr = () => PP.dayStr(new Date());
+
   PP.api = async function (method, path, body) {
     const opts = { method, credentials: 'same-origin', headers: {} };
     if (body !== undefined) {
@@ -92,9 +101,17 @@
       ${opts.footer ? `<div class="modal-foot">${opts.footer}</div>` : ''}
     </div>`;
     root.appendChild(bg);
+    let closed = false;
     const close = () => {
+      if (closed) return;
+      closed = true;
       bg.remove();
       document.removeEventListener('keydown', onKey);
+      if (opts.onClose) {
+        try {
+          opts.onClose();
+        } catch (e) {}
+      }
     };
     const onKey = (e) => {
       if (e.key === 'Escape') close();

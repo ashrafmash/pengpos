@@ -46,10 +46,20 @@ function receiptHTML(sale, settings, overrideMode) {
   const currency = settings.currency || 'ج.م';
   const autoPrint = thermal || mode === 'a4' ? !!settings.printReceiptAutomatically : false;
 
+  // which delivery the item came from, so a batch can be traced on paper too
+  const batchNote = (l) => {
+    const b = Array.isArray(l.batches) && l.batches.length ? l.batches[0] : null;
+    if (!b) return '';
+    const bits = [];
+    if (b.batchNo) bits.push('تشغيلة ' + esc(b.batchNo));
+    if (b.expiry) bits.push('صلاحية ' + esc(b.expiry));
+    return bits.length ? `<div class="muted" style="font-size:.82em;line-height:1.25">${bits.join(' · ')}</div>` : '';
+  };
+
   const lines = sale.lines
     .map(
       (l) => `<tr>
-      <td class="nm">${esc(l.name)}${l.unit ? ` <span class="muted">(${esc(l.unit)})</span>` : ''}</td>
+      <td class="nm">${esc(l.name)}${l.unit ? ` <span class="muted">(${esc(l.unit)})</span>` : ''}${batchNote(l)}</td>
       <td class="c">${qty(l.qty)}</td>
       <td class="c">${money(l.price)}</td>
       <td class="l">${money(l.total)}</td>

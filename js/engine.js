@@ -1,4 +1,4 @@
-/* Pengpos 2026-12-25 — phone build engine.
+/* Pengpos 2026-12-28 — phone build engine.
    Runs the desktop build's own server logic inside the browser, over IndexedDB. */
 (function () {
 'use strict';
@@ -399,6 +399,14 @@ class BrowserStore {
   hydrate() {
     const db = this.data;
     if (!db) return db;
+    // A database saved by an earlier build may be missing a collection the
+    // current one expects; add the empty ones instead of failing on them.
+    for (const k of ['categories', 'products', 'customers', 'suppliers', 'sales', 'purchases', 'expenses', 'payments', 'supplierPayments', 'cashSessions', 'stockMoves', 'jobs', 'productions', 'stocktakes', 'batches', 'audit', 'users']) {
+      if (!Array.isArray(db[k])) db[k] = [];
+    }
+    if (!db.settings) db.settings = {};
+    if (!db.counters) db.counters = {};
+    if (db.settings.expiryAlertDays == null) db.settings.expiryAlertDays = 30;
     if (!Object.prototype.hasOwnProperty.call(db, 'noSeq')) {
       Object.defineProperty(db, 'noSeq', { value: (k, p) => this.nextNo(k, p), enumerable: false, configurable: true });
       Object.defineProperty(db, 'logAudit', { value: (u, a, d) => this.audit(u, a, d), enumerable: false, configurable: true });
@@ -569,6 +577,23 @@ function str(v, max = 200) {
   return String(v == null ? '' : v).trim().slice(0, max);
 }
 
+// local calendar day as YYYY-MM-DD (the shop's own date, not UTC)
+function localDay(d) {
+  const x = d ? new Date(d) : new Date();
+  return `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, '0')}-${String(x.getDate()).padStart(2, '0')}`;
+}
+
+// days left until an expiry date; negative means it has already passed
+function daysToExpiry(expiry) {
+  if (!expiry) return null;
+  const [y, m, d] = String(expiry).split('-').map(Number);
+  if (!y || !m || !d) return null;
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const exp = new Date(y, m - 1, d, 23, 59, 59, 999).getTime();
+  return Math.round((exp - today) / 86400000);
+}
+
 function categorySubtree(categories, id) {
   const ids = new Set([id]);
   let changed = true;
@@ -584,7 +609,7 @@ function categorySubtree(categories, id) {
   return ids;
 }
 
-module.exports = { categorySubtree, r2, num, id, nowISO, dayKey, dayStart, dayEnd, money, qty, clamp, str };
+module.exports = { categorySubtree, r2, num, id, nowISO, dayKey, dayStart, dayEnd, money, qty, clamp, str, localDay, daysToExpiry };
 
 },
 "shims/crypto.js": function(module, exports, require){
@@ -1187,10 +1212,20 @@ function receiptHTML(sale, settings, overrideMode) {
   const currency = settings.currency || 'ج.م';
   const autoPrint = thermal || mode === 'a4' ? !!settings.printReceiptAutomatically : false;
 
+  // which delivery the item came from, so a batch can be traced on paper too
+  const batchNote = (l) => {
+    const b = Array.isArray(l.batches) && l.batches.length ? l.batches[0] : null;
+    if (!b) return '';
+    const bits = [];
+    if (b.batchNo) bits.push('تشغيلة ' + esc(b.batchNo));
+    if (b.expiry) bits.push('صلاحية ' + esc(b.expiry));
+    return bits.length ? `<div class="muted" style="font-size:.82em;line-height:1.25">${bits.join(' · ')}</div>` : '';
+  };
+
   const lines = sale.lines
     .map(
       (l) => `<tr>
-      <td class="nm">${esc(l.name)}${l.unit ? ` <span class="muted">(${esc(l.unit)})</span>` : ''}</td>
+      <td class="nm">${esc(l.name)}${l.unit ? ` <span class="muted">(${esc(l.unit)})</span>` : ''}${batchNote(l)}</td>
       <td class="c">${qty(l.qty)}</td>
       <td class="c">${money(l.price)}</td>
       <td class="l">${money(l.total)}</td>
@@ -1462,7 +1497,7 @@ module.exports = { receiptHTML, reportHTML, quoteHTML, cashHTML, stocktakeHTML, 
 'use strict';
 
 const { ApiError } = require('./router');
-const { r2, num, id, nowISO } = require('./util');
+const { r2, num, id, nowISO, daysToExpiry, localDay } = require('./util');
 const shoptypes = require('../shoptypes');
 
 function modulesOf(db) {
@@ -1574,11 +1609,92 @@ function assertComponents(db, product, qty) {
 
 // ---------- stock ----------
 
-function stockMove(db, product, qtyBase, type, ref, note, user) {
+// ---------- batches / expiry ----------
+// A batch is one delivery of one product with its own expiry date and its own
+// remaining quantity. The product's own stock stays the single truth for how
+// much is on the shelf; batches are the sub-ledger that says which of it goes
+// off first. Sum(batches) can be less than stock only for products that do not
+// track expiry, and the expiry screen shows any difference as "without a date".
+
+function batchList(db, productId) {
+  return (db.batches || []).filter((b) => b.productId === productId && num(b.qty) > 0);
+}
+
+// nearest expiry first; a batch with no date goes last
+function fefoSort(a, b) {
+  const ea = a.expiry || '9999-12-31';
+  const eb = b.expiry || '9999-12-31';
+  if (ea !== eb) return ea < eb ? -1 : 1;
+  return String(a.receivedAt || '') < String(b.receivedAt || '') ? -1 : 1;
+}
+
+function addBatch(db, product, b, user) {
+  if (!Array.isArray(db.batches)) db.batches = [];
+  if (!(num(b.qty) > 0)) return null;
+  const rec = {
+    id: id('b'),
+    productId: product.id,
+    productName: product.name,
+    batchNo: String(b.batchNo == null ? '' : b.batchNo).trim().slice(0, 40),
+    expiry: b.expiry || null,
+    qty: r2(num(b.qty)),
+    cost: r2(num(b.cost, product.cost)),
+    receivedAt: nowISO(),
+    ref: b.ref || '',
+    note: String(b.note || '').slice(0, 200),
+    userId: user ? user.id : null,
+  };
+  db.batches.unshift(rec);
+  return rec;
+}
+
+// takes qtyBase out of the batches, nearest expiry first; returns what it took
+function consumeBatches(db, product, qtyBase) {
+  let need = r2(num(qtyBase));
+  const taken = [];
+  if (!(need > 0)) return taken;
+  for (const b of batchList(db, product.id).sort(fefoSort)) {
+    if (need <= 0) break;
+    const take = Math.min(num(b.qty), need);
+    if (!(take > 0)) continue;
+    b.qty = r2(num(b.qty) - take);
+    need = r2(need - take);
+    taken.push({ batchId: b.id, batchNo: b.batchNo, expiry: b.expiry, qty: r2(take), cost: r2(num(b.cost)) });
+  }
+  return taken;
+}
+
+function restoreBatch(db, product, alloc, ref, user) {
+  const b = (db.batches || []).find((x) => x.id === alloc.batchId);
+  if (b) {
+    b.qty = r2(num(b.qty) + num(alloc.qty));
+    return b;
+  }
+  return addBatch(db, product, { qty: alloc.qty, cost: alloc.cost, batchNo: alloc.batchNo, expiry: alloc.expiry, ref: ref, note: 'مرتجع' }, user);
+}
+
+function batchTotal(db, productId) {
+  return r2(batchList(db, productId).reduce((s, b) => s + num(b.qty), 0));
+}
+
+function nearestBatch(db, productId) {
+  return batchList(db, productId).sort(fefoSort)[0] || null;
+}
+
+function tracksExpiry(db, product) {
+  return !!product.tracksExpiry || batchList(db, product.id).length > 0;
+}
+
+// Every stock change goes through here, so the batch ledger can never drift
+// away from the stock: a sale takes the nearest expiry first, a delivery adds
+// its own batch, and anything that arrives without a date is kept as a batch
+// with no date instead of being quietly lost.
+function stockMove(db, product, qtyBase, type, ref, note, user, opts) {
   const before = num(product.stock);
   const after = r2(before + qtyBase);
   product.stock = after;
-  db.stockMoves.unshift({
+  const o = opts || {};
+  const move = {
     id: id('m'),
     at: nowISO(),
     productId: product.id,
@@ -1590,8 +1706,36 @@ function stockMove(db, product, qtyBase, type, ref, note, user) {
     ref: ref || '',
     note: note || '',
     userId: user ? user.id : null,
-  });
+  };
+  const q = r2(num(qtyBase));
+  if (q < 0 && tracksExpiry(db, product)) {
+    move.batches = consumeBatches(db, product, -q);
+    if (move.batches.length) {
+      move.batchNo = move.batches[0].batchNo;
+      move.expiry = move.batches[0].expiry;
+    }
+  } else if (q > 0 && o.batch) {
+    const b = addBatch(db, product, Object.assign({ ref: ref || '', cost: product.cost }, o.batch), user);
+    if (b) {
+      move.batchId = b.id;
+      move.batchNo = b.batchNo;
+      move.expiry = b.expiry;
+    }
+  } else if (q > 0 && o.restore) {
+    for (const a of o.restore) restoreBatch(db, product, a, ref, user);
+    if (o.restore.length) {
+      move.batchNo = o.restore[0].batchNo;
+      move.expiry = o.restore[0].expiry;
+    }
+  } else if (q > 0 && product.tracksExpiry) {
+    // opening stock, production output, a stocktake increase: it is real stock
+    // but nobody said when it expires, so it sits in a batch with no date
+    const b = addBatch(db, product, { qty: q, cost: product.cost, batchNo: '', expiry: null, ref: ref || '', note: o.note || 'بدون تاريخ صلاحية' }, user);
+    if (b) move.batchId = b.id;
+  }
+  db.stockMoves.unshift(move);
   if (db.stockMoves.length > 20000) db.stockMoves.length = 20000;
+  return move;
 }
 
 function assertStock(db, product, qtyBase) {
@@ -1671,7 +1815,11 @@ function applySaleStock(db, sale, dir, user) {
     if (!p) continue;
     const delta = r2(dir * l.baseQty);
     if (delta < 0) assertStock(db, p, delta);
-    stockMove(db, p, delta, dir < 0 ? 'sale' : 'return', sale.no, '', user);
+    const back = dir > 0 && Array.isArray(l.batches) && l.batches.length ? { restore: l.batches } : null;
+    const mv = stockMove(db, p, delta, dir < 0 ? 'sale' : 'return', sale.no, '', user, back);
+    // what went out, batch by batch, stays on the invoice line so the receipt
+    // and a later return both know which delivery it came from
+    if (mv && mv.batches && mv.batches.length) l.batches = mv.batches;
   }
 }
 
@@ -1828,6 +1976,17 @@ function returnSale(db, user, saleId, payload) {
     if (q <= 0) continue;
     const unitPrice = src.qty > 0 ? src.total / src.qty : 0;
     const srcProduct = byId(db.products, src.productId);
+    const share = src.qty > 0 ? q / src.qty : 0;
+    let left = q;
+    const backBatches = [];
+    for (const a of src.batches || []) {
+      if (left <= 0) break;
+      const take = r2(Math.min(left, num(a.qty) * share));
+      if (!(take > 0)) continue;
+      backBatches.push({ batchId: a.batchId, batchNo: a.batchNo, expiry: a.expiry, qty: take, cost: a.cost });
+      left = r2(left - take);
+    }
+    if (left > 0 && backBatches.length) backBatches[backBatches.length - 1].qty = r2(backBatches[backBatches.length - 1].qty + left);
     lines.push({
       productId: src.productId,
       name: src.name,
@@ -1843,6 +2002,7 @@ function returnSale(db, user, saleId, payload) {
       isService: src.isService,
       isComposite: !!src.isComposite,
       components: src.isComposite && srcProduct ? expandComponents(db, srcProduct, q, 0) : null,
+      batches: backBatches,
     });
   }
   if (!lines.length) throw new ApiError(400, 'مفيش كميات للاسترجاع');
@@ -1926,6 +2086,7 @@ function createPurchase(db, user, payload) {
     const q = num(raw.qty);
     if (q <= 0) throw new ApiError(400, `الكمية غلط: ${p.name}`);
     const cost = r2(num(raw.cost));
+    const expiry = /^\d{4}-\d{2}-\d{2}$/.test(String(raw.expiry || '')) ? String(raw.expiry) : null;
     return {
       productId: p.id,
       name: p.name,
@@ -1935,6 +2096,8 @@ function createPurchase(db, user, payload) {
       baseQty: r2(q * u.factor),
       cost,
       total: r2(q * cost),
+      batchNo: String(raw.batchNo == null ? '' : raw.batchNo).trim().slice(0, 40),
+      expiry,
     };
   });
   const total = r2(lines.reduce((s, l) => s + l.total, 0));
@@ -1958,7 +2121,8 @@ function createPurchase(db, user, payload) {
   for (const l of lines) {
     const p = byId(db.products, l.productId);
     if (!p) continue;
-    stockMove(db, p, l.baseQty, 'purchase', purchase.no, '', user);
+    const batch = p.tracksExpiry || l.expiry || l.batchNo ? { qty: l.baseQty, cost: l.cost, batchNo: l.batchNo, expiry: l.expiry } : null;
+    stockMove(db, p, l.baseQty, 'purchase', purchase.no, '', user, batch ? { batch } : null);
     // moving average cost per base unit
     if (!p.isService && l.baseQty > 0) {
       const oldQty = Math.max(0, num(p.stock) - l.baseQty);
@@ -2185,6 +2349,13 @@ function closeSession(db, user, payload) {
 
 module.exports = {
   byId,
+  batchList,
+  batchTotal,
+  nearestBatch,
+  addBatch,
+  consumeBatches,
+  daysToExpiry,
+  localDay,
   expandComponents,
   compositeCost,
   assertComponents,
@@ -2316,7 +2487,7 @@ const { ApiError } = require('../lib/router');
 const { hashSecret, verifySecret, createSession } = require('../lib/auth');
 const { seed, ALL_PERMS, CASHIER_PERMS } = require('../lib/seed');
 const shoptypes = require('../shoptypes');
-const { id, str, num, r2, nowISO } = require('../lib/util');
+const { id, str, num, r2, nowISO, daysToExpiry } = require('../lib/util');
 
 function publicUser(u) {
   const perms = u.role === 'owner' ? Object.assign({}, ALL_PERMS) : Object.assign({}, CASHIER_PERMS, u.perms || {});
@@ -2443,6 +2614,8 @@ function register(r) {
       shopType: shoptypes.get(db.settings.shopType),
       openSession: db.cashSessions.find((s) => !s.closedAt) || null,
       backupAge: backupAge(db),
+      expiry: expiryCounts(db),
+      attachments: attachmentTotals(db),
     };
   });
 
@@ -2539,6 +2712,35 @@ function register(r) {
   });
 }
 
+// how many batches are past their date, and how many are close to it
+function expiryCounts(db) {
+  const days = num((db.settings && db.settings.expiryAlertDays), 30);
+  let expired = 0;
+  let soon = 0;
+  for (const b of db.batches || []) {
+    if (!(num(b.qty) > 0) || !b.expiry) continue;
+    const left = daysToExpiry(b.expiry);
+    if (left == null) continue;
+    if (left < 0) expired++;
+    else if (left <= days) soon++;
+  }
+  return { expired: expired, soon: soon, days: days };
+}
+
+function attachmentTotals(db) {
+  let count = 0;
+  let bytes = 0;
+  for (const key of ['purchases', 'expenses', 'supplierPayments', 'stocktakes']) {
+    for (const doc of db[key] || []) {
+      for (const a of doc.attachments || []) {
+        count++;
+        bytes += num(a.size);
+      }
+    }
+  }
+  return { count: count, bytes: bytes };
+}
+
 function backupAge(db) {
   const last = db.audit.find((a) => a.action === 'backup-download');
   if (!last) return null;
@@ -2555,7 +2757,7 @@ const { hashSecret } = require('./auth');
 const shoptypes = require('../shoptypes');
 const { id, nowISO } = require('./util');
 
-const VERSION = 2;
+const VERSION = 3;
 
 const ALL_PERMS = {
   sales: true, returns: true, discounts: true, products: true, stock: true,
@@ -2606,6 +2808,7 @@ async function seed({ shopName, shopType, ownerName, username, password, pin }) 
       barcodeBeep: true,
       scaleBarcodePrefix: '2',
       backupReminderDays: 7,
+      expiryAlertDays: 30,
     },
     users: [
       {
@@ -2634,6 +2837,7 @@ async function seed({ shopName, shopType, ownerName, username, password, pin }) 
     jobs: [],
     productions: [],
     stocktakes: [],
+    batches: [],
     audit: [],
     counters: { sale: 0, purchase: 0, job: 0, production: 0, expense: 0, stocktake: 0 },
   };
@@ -2665,7 +2869,7 @@ module.exports = { seed, VERSION, blankDataFor, ALL_PERMS, CASHIER_PERMS, DEFAUL
 'use strict';
 
 const { ApiError, requirePerm } = require('../lib/router');
-const { id, str, num, r2, categorySubtree } = require('../lib/util');
+const { id, str, num, r2, categorySubtree, daysToExpiry } = require('../lib/util');
 const logic = require('../lib/logic');
 
 function cleanUnits(raw, fallbackName) {
@@ -2702,6 +2906,7 @@ function cleanProduct(b, existing) {
     stock: existing ? num(existing.stock) : 0,
     minStock: b.minStock != null && b.minStock !== '' ? r2(num(b.minStock)) : null,
     isService: !!b.isService,
+    tracksExpiry: !!b.tracksExpiry,
     active: b.active !== false,
     notes: str(b.notes, 300),
     isComposite: !!b.isComposite,
@@ -2767,7 +2972,14 @@ function register(r) {
       );
     }
     list = list.slice().sort((a, b) => a.name.localeCompare(b.name, 'ar'));
-    return { products: list, count: list.length };
+    // the POS warns before selling the last of a batch that has already gone off
+    const withExpiry = list.map((p) => {
+      if (!p.tracksExpiry) return p;
+      const nb = logic.nearestBatch(ctx.db, p.id);
+      if (!nb) return p;
+      return Object.assign({}, p, { expiryHint: { expiry: nb.expiry, days: daysToExpiry(nb.expiry), batchNo: nb.batchNo } });
+    });
+    return { products: withExpiry, count: list.length };
   });
 
   r.get('/api/products/barcode/:code', (ctx) => {
@@ -2832,7 +3044,9 @@ function register(r) {
     const delta = mode === 'set' ? r2(q - num(p.stock)) : q;
     if (delta === 0) return { product: p };
     if (delta < 0) logic.assertStock(ctx.db, p, delta);
-    logic.stockMove(ctx.db, p, delta, 'adjust', '', str(b.note, 200) || 'تسوية مخزون', ctx.user);
+    const expiry = /^\d{4}-\d{2}-\d{2}$/.test(String(b.expiry || '')) ? String(b.expiry) : null;
+    const batch = delta > 0 && (b.batchNo || expiry) ? { batch: { qty: delta, cost: p.cost, batchNo: str(b.batchNo, 40), expiry } } : null;
+    logic.stockMove(ctx.db, p, delta, 'adjust', '', str(b.note, 200) || 'تسوية مخزون', ctx.user, batch);
     ctx.store.audit(ctx.user, 'stock-adjust', `${p.name}: ${delta}`);
     ctx.store.save();
     return { product: p };
@@ -3297,6 +3511,7 @@ function register(r) {
         cost: r2(num(p.cost)),
         value: r2(num(p.stock) * num(p.cost)),
         low: num(p.stock) <= (p.minStock != null ? num(p.minStock) : num(ctx.db.settings.lowStockDefault)),
+        tracksExpiry: !!p.tracksExpiry,
       }))
       .filter((x) => !onlyLow || x.low);
     const totalValue = r2(rows.reduce((s, x) => s + x.value, 0));
@@ -3318,7 +3533,7 @@ module.exports = { register, inRange };
 'use strict';
 
 const { ApiError } = require('../lib/router');
-const { num, r2, dayKey, dayStart, dayEnd, money, categorySubtree } = require('../lib/util');
+const { num, r2, dayKey, dayStart, dayEnd, money, categorySubtree, daysToExpiry, localDay } = require('../lib/util');
 const xlsx = require('../lib/xlsx');
 
 function range(query) {
@@ -3547,6 +3762,72 @@ function register(r) {
       headers: {
         'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
         'Content-Disposition': `attachment; filename="report.xlsx"; filename*=UTF-8''${fname}`,
+      },
+    };
+  });
+
+  // What is going off, what is close, and what has stock but no date at all.
+  r.get('/api/expiry', (ctx) => {
+    const db = ctx.db;
+    const days = Math.max(0, num(ctx.query.get('days'), num(db.settings.expiryAlertDays, 30)));
+    const today = localDay();
+    const byProduct = {};
+    for (const p of db.products) byProduct[p.id] = p;
+    const expired = [];
+    const soon = [];
+    const noDate = [];
+    for (const b of db.batches || []) {
+      const qtyLeft = num(b.qty);
+      if (!(qtyLeft > 0)) continue;
+      const p = byProduct[b.productId];
+      if (!p) continue;
+      const left = b.expiry ? daysToExpiry(b.expiry) : null;
+      const row = {
+        productId: b.productId,
+        productName: p.name,
+        baseUnit: p.baseUnit,
+        batchId: b.id,
+        batchNo: b.batchNo || '',
+        expiry: b.expiry || null,
+        qty: r2(qtyLeft),
+        cost: r2(num(b.cost)),
+        value: r2(qtyLeft * num(b.cost)),
+        days: left,
+        receivedAt: b.receivedAt || null,
+        ref: b.ref || '',
+      };
+      if (left == null) noDate.push(row);
+      else if (left < 0) expired.push(row);
+      else if (left <= days) soon.push(row);
+    }
+    const byExpiry = (a, b) => String(a.expiry || '9999').localeCompare(String(b.expiry || '9999'));
+    expired.sort(byExpiry);
+    soon.sort(byExpiry);
+    noDate.sort((a, b) => a.productName.localeCompare(b.productName, 'ar'));
+    // products that track expiry but whose stock is not covered by batches
+    const loose = [];
+    for (const p of db.products) {
+      if (!p.tracksExpiry || p.isService || p.active === false) continue;
+      const covered = (db.batches || []).filter((b) => b.productId === p.id && num(b.qty) > 0).reduce((s, b) => s + num(b.qty), 0);
+      const gap = r2(num(p.stock) - covered);
+      if (gap > 0.0009) loose.push({ productId: p.id, productName: p.name, baseUnit: p.baseUnit, stock: r2(num(p.stock)), covered: r2(covered), gap });
+    }
+    const sum = (rows) => r2(rows.reduce((s, x) => s + x.value, 0));
+    return {
+      today: today,
+      days: days,
+      expired: expired,
+      soon: soon,
+      noDate: noDate,
+      loose: loose,
+      totals: {
+        expiredCount: expired.length,
+        soonCount: soon.length,
+        noDateCount: noDate.length,
+        looseCount: loose.length,
+        expiredValue: sum(expired),
+        soonValue: sum(soon),
+        noDateValue: sum(noDate),
       },
     };
   });
@@ -3809,9 +4090,47 @@ module.exports = { build, zip };
 'use strict';
 
 const { ApiError } = require('../lib/router');
-const { str, num, r2 } = require('../lib/util');
+const { str, num, r2, id, nowISO } = require('../lib/util');
 const shoptypes = require('../shoptypes');
 const { modulesOf } = require('./auth');
+const idb = require('../../idb');
+
+// Documents a paper can be attached to. The bytes live in IndexedDB under
+// "att-<id>" and only their description sits on the document itself, so the
+// database stays small and the daily internal copies stay cheap.
+const ATT_DOCS = {
+  purchase: { list: 'purchases', label: 'أمر شراء' },
+  expense: { list: 'expenses', label: 'مصروف' },
+  supplierPayment: { list: 'supplierPayments', label: 'سداد مورد' },
+  stocktake: { list: 'stocktakes', label: 'جرد' },
+};
+const ATT_MAX_BYTES = 4 * 1024 * 1024;
+
+function attDoc(ctx, docType, docId) {
+  const meta = ATT_DOCS[docType];
+  if (!meta) throw new ApiError(400, 'نوع المستند غير معروف');
+  const doc = (ctx.db[meta.list] || []).find((x) => x.id === docId);
+  if (!doc) throw new ApiError(404, 'المستند غير موجود');
+  return doc;
+}
+
+function attMeta(rec) {
+  return { id: rec.id, name: rec.name, mime: rec.mime, size: rec.size, thumb: rec.thumb || '', createdAt: rec.createdAt };
+}
+
+// every stored attachment, for the backup file
+async function allAttachments(db) {
+  const out = [];
+  for (const key of Object.keys(ATT_DOCS)) {
+    for (const doc of db[ATT_DOCS[key].list] || []) {
+      for (const a of doc.attachments || []) {
+        const rec = await idb.get('att-' + a.id);
+        if (rec && typeof rec.data === 'string') out.push(rec);
+      }
+    }
+  }
+  return out;
+}
 
 const EDITABLE = [
   'shopName',
@@ -3831,6 +4150,7 @@ const EDITABLE = [
   'maxDiscountPercent',
   'barcodeBeep',
   'backupReminderDays',
+  'expiryAlertDays',
 ];
 
 function register(r) {
@@ -3880,17 +4200,78 @@ function register(r) {
     return { audit: ctx.db.audit.slice(0, 300) };
   });
 
+  // ---------- attachments ----------
+  r.get('/api/attachments', (ctx) => {
+    const doc = attDoc(ctx, ctx.query.get('docType'), ctx.query.get('docId'));
+    return { attachments: (doc.attachments || []).slice() };
+  });
+
+  r.get('/api/attachments/:id', async (ctx) => {
+    const rec = await idb.get('att-' + ctx.params.id);
+    if (!rec) throw new ApiError(404, 'المرفق غير موجود');
+    return { attachment: rec };
+  });
+
+  r.post('/api/attachments', async (ctx) => {
+    const b = ctx.body || {};
+    const doc = attDoc(ctx, b.docType, b.docId);
+    const data = String(b.data || '');
+    if (!/^data:[^;,]+;base64,/.test(data)) throw new ApiError(400, 'الملف مش صالح');
+    const bytes = Math.round((data.length - data.indexOf(',') - 1) * 0.75);
+    if (!bytes) throw new ApiError(400, 'الملف فاضي');
+    if (bytes > ATT_MAX_BYTES) throw new ApiError(400, 'الملف كبير جدًا — الحد 4 ميجا بعد الضغط');
+    const rec = {
+      id: id('att'),
+      docType: b.docType,
+      docId: b.docId,
+      name: str(b.name, 120) || 'مرفق',
+      mime: str(b.mime, 80) || 'application/octet-stream',
+      size: bytes,
+      data,
+      thumb: typeof b.thumb === 'string' && b.thumb.indexOf('data:') === 0 ? b.thumb : '',
+      createdAt: nowISO(),
+      userId: ctx.user.id,
+      userName: ctx.user.name,
+    };
+    await idb.put('att-' + rec.id, rec);
+    if (!Array.isArray(doc.attachments)) doc.attachments = [];
+    doc.attachments.push(attMeta(rec));
+    ctx.store.audit(ctx.user, 'attachment-add', `${ATT_DOCS[b.docType].label} — ${rec.name}`);
+    ctx.store.save();
+    return { attachment: attMeta(rec) };
+  });
+
+  r.del('/api/attachments/:id', async (ctx) => {
+    const rec = await idb.get('att-' + ctx.params.id);
+    for (const key of Object.keys(ATT_DOCS)) {
+      for (const doc of ctx.db[ATT_DOCS[key].list] || []) {
+        if (!Array.isArray(doc.attachments)) continue;
+        const i = doc.attachments.findIndex((a) => a.id === ctx.params.id);
+        if (i >= 0) doc.attachments.splice(i, 1);
+      }
+    }
+    await idb.del('att-' + ctx.params.id);
+    ctx.store.audit(ctx.user, 'attachment-delete', rec ? rec.name : ctx.params.id);
+    ctx.store.save();
+    return { ok: true };
+  });
+
   // ---------- backup / restore ----------
-  r.get('/api/backup/download', (ctx) => {
+  // The attachments travel inside the same file: a backup that left them
+  // behind would be a backup of the numbers without the paper behind them.
+  r.get('/api/backup/download', async (ctx) => {
+    const attachments = await allAttachments(ctx.db);
     const payload = {
       app: 'pengpos',
       version: require('../../package.json').version,
       exportedAt: new Date().toISOString(),
       shopName: ctx.db.settings.shopName,
+      attachmentCount: attachments.length,
+      attachments: attachments,
       data: ctx.db,
     };
-    const buf = Buffer.from(JSON.stringify(payload, null, 1), 'utf8');
-    ctx.store.audit(ctx.user, 'backup-download', `${buf.length} bytes`);
+    const buf = Buffer.from(JSON.stringify(payload), 'utf8');
+    ctx.store.audit(ctx.user, 'backup-download', `${buf.length} bytes — ${attachments.length} مرفق`);
     ctx.store.save();
     const fname = encodeURIComponent(`pengpos-backup-${new Date().toISOString().slice(0, 10)}.json`);
     return {
@@ -3902,7 +4283,7 @@ function register(r) {
     };
   });
 
-  r.post('/api/backup/restore', (ctx) => {
+  r.post('/api/backup/restore', async (ctx) => {
     if (ctx.user.role !== 'owner') throw new ApiError(403, 'الاستعادة للمالك فقط');
     const b = ctx.body || {};
     let payload = b.data || b;
@@ -3930,6 +4311,15 @@ function register(r) {
     const safety = path.join(ctx.store.backupDir, `before-restore-${stamp}.json`);
     fs.writeFileSync(safety, JSON.stringify(ctx.db, null, 1), 'utf8');
 
+    // attachments ride in the same file; put them back before anything reads them
+    const atts = Array.isArray(payload.attachments) ? payload.attachments : [];
+    let attsRestored = 0;
+    for (const a of atts) {
+      if (!a || !a.id || typeof a.data !== 'string' || a.data.indexOf('data:') !== 0) continue;
+      await idb.put('att-' + a.id, a);
+      attsRestored++;
+    }
+
     const owner = data.users.find((u) => u.role === 'owner') || data.users[0];
     ctx.store.data = data;
     ctx.store.hydrate();
@@ -3943,13 +4333,67 @@ function register(r) {
     if (!me) {
       const s = require('../lib/auth').createSession(owner, ctx.key);
       ctx.setSession(s.token);
-      return { ok: true, relogin: false, csrf: s.csrf, user: { id: owner.id, name: owner.name, role: owner.role } };
+      return { ok: true, relogin: false, csrf: s.csrf, user: { id: owner.id, name: owner.name, role: owner.role }, attachments: attsRestored };
     }
-    return { ok: true, relogin: true };
+    return { ok: true, relogin: true, attachments: attsRestored };
   });
 }
 
 module.exports = { register };
+
+},
+"idb.js": function(module, exports, require){
+'use strict';
+// Tiny IndexedDB wrapper. Two stores: kv (documents) and backups (daily copies).
+const DB_NAME = 'pengpos';
+const DB_VER = 1;
+let dbp = null;
+
+function open() {
+  if (dbp) return dbp;
+  dbp = new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, DB_VER);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv');
+      if (!db.objectStoreNames.contains('backups')) db.createObjectStore('backups');
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  return dbp;
+}
+
+function tx(store, mode, fn) {
+  return open().then(
+    (db) =>
+      new Promise((resolve, reject) => {
+        const t = db.transaction(store, mode);
+        const s = t.objectStore(store);
+        let req;
+        try {
+          req = fn(s);
+        } catch (e) {
+          reject(e);
+          return;
+        }
+        t.oncomplete = () => resolve(req ? req.result : undefined);
+        t.onerror = () => reject(t.error);
+        t.onabort = () => reject(t.error);
+      })
+  );
+}
+
+const get = (k) => tx('kv', 'readonly', (s) => s.get(k));
+const put = (k, v) => tx('kv', 'readwrite', (s) => s.put(v, k));
+const del = (k) => tx('kv', 'readwrite', (s) => s.delete(k));
+
+const bGet = (k) => tx('backups', 'readonly', (s) => s.get(k));
+const bPut = (k, v) => tx('backups', 'readwrite', (s) => s.put(v, k));
+const bDel = (k) => tx('backups', 'readwrite', (s) => s.delete(k));
+const bKeys = () => tx('backups', 'readonly', (s) => s.getAllKeys());
+
+module.exports = { open, get, put, del, bGet, bPut, bDel, bKeys };
 
 },
 "server/routes/stocktake.js": function(module, exports, require){

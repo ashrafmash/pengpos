@@ -67,6 +67,14 @@ class BrowserStore {
   hydrate() {
     const db = this.data;
     if (!db) return db;
+    // A database saved by an earlier build may be missing a collection the
+    // current one expects; add the empty ones instead of failing on them.
+    for (const k of ['categories', 'products', 'customers', 'suppliers', 'sales', 'purchases', 'expenses', 'payments', 'supplierPayments', 'cashSessions', 'stockMoves', 'jobs', 'productions', 'stocktakes', 'batches', 'audit', 'users']) {
+      if (!Array.isArray(db[k])) db[k] = [];
+    }
+    if (!db.settings) db.settings = {};
+    if (!db.counters) db.counters = {};
+    if (db.settings.expiryAlertDays == null) db.settings.expiryAlertDays = 30;
     if (!Object.prototype.hasOwnProperty.call(db, 'noSeq')) {
       Object.defineProperty(db, 'noSeq', { value: (k, p) => this.nextNo(k, p), enumerable: false, configurable: true });
       Object.defineProperty(db, 'logAudit', { value: (u, a, d) => this.audit(u, a, d), enumerable: false, configurable: true });

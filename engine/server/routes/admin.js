@@ -1,9 +1,47 @@
 'use strict';
 
 const { ApiError } = require('../lib/router');
-const { str, num, r2 } = require('../lib/util');
+const { str, num, r2, id, nowISO } = require('../lib/util');
 const shoptypes = require('../shoptypes');
 const { modulesOf } = require('./auth');
+const idb = require('../../idb');
+
+// Documents a paper can be attached to. The bytes live in IndexedDB under
+// "att-<id>" and only their description sits on the document itself, so the
+// database stays small and the daily internal copies stay cheap.
+const ATT_DOCS = {
+  purchase: { list: 'purchases', label: 'أمر شراء' },
+  expense: { list: 'expenses', label: 'مصروف' },
+  supplierPayment: { list: 'supplierPayments', label: 'سداد مورد' },
+  stocktake: { list: 'stocktakes', label: 'جرد' },
+};
+const ATT_MAX_BYTES = 4 * 1024 * 1024;
+
+function attDoc(ctx, docType, docId) {
+  const meta = ATT_DOCS[docType];
+  if (!meta) throw new ApiError(400, 'نوع المستند غير معروف');
+  const doc = (ctx.db[meta.list] || []).find((x) => x.id === docId);
+  if (!doc) throw new ApiError(404, 'المستند غير موجود');
+  return doc;
+}
+
+function attMeta(rec) {
+  return { id: rec.id, name: rec.name, mime: rec.mime, size: rec.size, thumb: rec.thumb || '', createdAt: rec.createdAt };
+}
+
+// every stored attachment, for the backup file
+async function allAttachments(db) {
+  const out = [];
+  for (const key of Object.keys(ATT_DOCS)) {
+    for (const doc of db[ATT_DOCS[key].list] || []) {
+      for (const a of doc.attachments || []) {
+        const rec = await idb.get('att-' + a.id);
+        if (rec && typeof rec.data === 'string') out.push(rec);
+      }
+    }
+  }
+  return out;
+}
 
 const EDITABLE = [
   'shopName',
@@ -23,6 +61,7 @@ const EDITABLE = [
   'maxDiscountPercent',
   'barcodeBeep',
   'backupReminderDays',
+  'expiryAlertDays',
 ];
 
 function register(r) {
@@ -72,17 +111,78 @@ function register(r) {
     return { audit: ctx.db.audit.slice(0, 300) };
   });
 
+  // ---------- attachments ----------
+  r.get('/api/attachments', (ctx) => {
+    const doc = attDoc(ctx, ctx.query.get('docType'), ctx.query.get('docId'));
+    return { attachments: (doc.attachments || []).slice() };
+  });
+
+  r.get('/api/attachments/:id', async (ctx) => {
+    const rec = await idb.get('att-' + ctx.params.id);
+    if (!rec) throw new ApiError(404, 'المرفق غير موجود');
+    return { attachment: rec };
+  });
+
+  r.post('/api/attachments', async (ctx) => {
+    const b = ctx.body || {};
+    const doc = attDoc(ctx, b.docType, b.docId);
+    const data = String(b.data || '');
+    if (!/^data:[^;,]+;base64,/.test(data)) throw new ApiError(400, 'الملف مش صالح');
+    const bytes = Math.round((data.length - data.indexOf(',') - 1) * 0.75);
+    if (!bytes) throw new ApiError(400, 'الملف فاضي');
+    if (bytes > ATT_MAX_BYTES) throw new ApiError(400, 'الملف كبير جدًا — الحد 4 ميجا بعد الضغط');
+    const rec = {
+      id: id('att'),
+      docType: b.docType,
+      docId: b.docId,
+      name: str(b.name, 120) || 'مرفق',
+      mime: str(b.mime, 80) || 'application/octet-stream',
+      size: bytes,
+      data,
+      thumb: typeof b.thumb === 'string' && b.thumb.indexOf('data:') === 0 ? b.thumb : '',
+      createdAt: nowISO(),
+      userId: ctx.user.id,
+      userName: ctx.user.name,
+    };
+    await idb.put('att-' + rec.id, rec);
+    if (!Array.isArray(doc.attachments)) doc.attachments = [];
+    doc.attachments.push(attMeta(rec));
+    ctx.store.audit(ctx.user, 'attachment-add', `${ATT_DOCS[b.docType].label} — ${rec.name}`);
+    ctx.store.save();
+    return { attachment: attMeta(rec) };
+  });
+
+  r.del('/api/attachments/:id', async (ctx) => {
+    const rec = await idb.get('att-' + ctx.params.id);
+    for (const key of Object.keys(ATT_DOCS)) {
+      for (const doc of ctx.db[ATT_DOCS[key].list] || []) {
+        if (!Array.isArray(doc.attachments)) continue;
+        const i = doc.attachments.findIndex((a) => a.id === ctx.params.id);
+        if (i >= 0) doc.attachments.splice(i, 1);
+      }
+    }
+    await idb.del('att-' + ctx.params.id);
+    ctx.store.audit(ctx.user, 'attachment-delete', rec ? rec.name : ctx.params.id);
+    ctx.store.save();
+    return { ok: true };
+  });
+
   // ---------- backup / restore ----------
-  r.get('/api/backup/download', (ctx) => {
+  // The attachments travel inside the same file: a backup that left them
+  // behind would be a backup of the numbers without the paper behind them.
+  r.get('/api/backup/download', async (ctx) => {
+    const attachments = await allAttachments(ctx.db);
     const payload = {
       app: 'pengpos',
       version: require('../../package.json').version,
       exportedAt: new Date().toISOString(),
       shopName: ctx.db.settings.shopName,
+      attachmentCount: attachments.length,
+      attachments: attachments,
       data: ctx.db,
     };
-    const buf = Buffer.from(JSON.stringify(payload, null, 1), 'utf8');
-    ctx.store.audit(ctx.user, 'backup-download', `${buf.length} bytes`);
+    const buf = Buffer.from(JSON.stringify(payload), 'utf8');
+    ctx.store.audit(ctx.user, 'backup-download', `${buf.length} bytes — ${attachments.length} مرفق`);
     ctx.store.save();
     const fname = encodeURIComponent(`pengpos-backup-${new Date().toISOString().slice(0, 10)}.json`);
     return {
@@ -94,7 +194,7 @@ function register(r) {
     };
   });
 
-  r.post('/api/backup/restore', (ctx) => {
+  r.post('/api/backup/restore', async (ctx) => {
     if (ctx.user.role !== 'owner') throw new ApiError(403, 'الاستعادة للمالك فقط');
     const b = ctx.body || {};
     let payload = b.data || b;
@@ -122,6 +222,15 @@ function register(r) {
     const safety = path.join(ctx.store.backupDir, `before-restore-${stamp}.json`);
     fs.writeFileSync(safety, JSON.stringify(ctx.db, null, 1), 'utf8');
 
+    // attachments ride in the same file; put them back before anything reads them
+    const atts = Array.isArray(payload.attachments) ? payload.attachments : [];
+    let attsRestored = 0;
+    for (const a of atts) {
+      if (!a || !a.id || typeof a.data !== 'string' || a.data.indexOf('data:') !== 0) continue;
+      await idb.put('att-' + a.id, a);
+      attsRestored++;
+    }
+
     const owner = data.users.find((u) => u.role === 'owner') || data.users[0];
     ctx.store.data = data;
     ctx.store.hydrate();
@@ -135,9 +244,9 @@ function register(r) {
     if (!me) {
       const s = require('../lib/auth').createSession(owner, ctx.key);
       ctx.setSession(s.token);
-      return { ok: true, relogin: false, csrf: s.csrf, user: { id: owner.id, name: owner.name, role: owner.role } };
+      return { ok: true, relogin: false, csrf: s.csrf, user: { id: owner.id, name: owner.name, role: owner.role }, attachments: attsRestored };
     }
-    return { ok: true, relogin: true };
+    return { ok: true, relogin: true, attachments: attsRestored };
   });
 }
 

@@ -1,7 +1,7 @@
 'use strict';
 
 const { ApiError } = require('../lib/router');
-const { num, r2, dayKey, dayStart, dayEnd, money, categorySubtree } = require('../lib/util');
+const { num, r2, dayKey, dayStart, dayEnd, money, categorySubtree, daysToExpiry, localDay } = require('../lib/util');
 const xlsx = require('../lib/xlsx');
 
 function range(query) {
@@ -230,6 +230,72 @@ function register(r) {
       headers: {
         'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
         'Content-Disposition': `attachment; filename="report.xlsx"; filename*=UTF-8''${fname}`,
+      },
+    };
+  });
+
+  // What is going off, what is close, and what has stock but no date at all.
+  r.get('/api/expiry', (ctx) => {
+    const db = ctx.db;
+    const days = Math.max(0, num(ctx.query.get('days'), num(db.settings.expiryAlertDays, 30)));
+    const today = localDay();
+    const byProduct = {};
+    for (const p of db.products) byProduct[p.id] = p;
+    const expired = [];
+    const soon = [];
+    const noDate = [];
+    for (const b of db.batches || []) {
+      const qtyLeft = num(b.qty);
+      if (!(qtyLeft > 0)) continue;
+      const p = byProduct[b.productId];
+      if (!p) continue;
+      const left = b.expiry ? daysToExpiry(b.expiry) : null;
+      const row = {
+        productId: b.productId,
+        productName: p.name,
+        baseUnit: p.baseUnit,
+        batchId: b.id,
+        batchNo: b.batchNo || '',
+        expiry: b.expiry || null,
+        qty: r2(qtyLeft),
+        cost: r2(num(b.cost)),
+        value: r2(qtyLeft * num(b.cost)),
+        days: left,
+        receivedAt: b.receivedAt || null,
+        ref: b.ref || '',
+      };
+      if (left == null) noDate.push(row);
+      else if (left < 0) expired.push(row);
+      else if (left <= days) soon.push(row);
+    }
+    const byExpiry = (a, b) => String(a.expiry || '9999').localeCompare(String(b.expiry || '9999'));
+    expired.sort(byExpiry);
+    soon.sort(byExpiry);
+    noDate.sort((a, b) => a.productName.localeCompare(b.productName, 'ar'));
+    // products that track expiry but whose stock is not covered by batches
+    const loose = [];
+    for (const p of db.products) {
+      if (!p.tracksExpiry || p.isService || p.active === false) continue;
+      const covered = (db.batches || []).filter((b) => b.productId === p.id && num(b.qty) > 0).reduce((s, b) => s + num(b.qty), 0);
+      const gap = r2(num(p.stock) - covered);
+      if (gap > 0.0009) loose.push({ productId: p.id, productName: p.name, baseUnit: p.baseUnit, stock: r2(num(p.stock)), covered: r2(covered), gap });
+    }
+    const sum = (rows) => r2(rows.reduce((s, x) => s + x.value, 0));
+    return {
+      today: today,
+      days: days,
+      expired: expired,
+      soon: soon,
+      noDate: noDate,
+      loose: loose,
+      totals: {
+        expiredCount: expired.length,
+        soonCount: soon.length,
+        noDateCount: noDate.length,
+        looseCount: loose.length,
+        expiredValue: sum(expired),
+        soonValue: sum(soon),
+        noDateValue: sum(noDate),
       },
     };
   });
