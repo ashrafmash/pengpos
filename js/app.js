@@ -271,7 +271,7 @@
         <nav id="nav"></nav>
         <div class="side-foot">
           <div style="margin-bottom:6px">${PP.esc(PP.state.user.name)} · ${PP.state.user.role === 'owner' ? 'مالك' : 'كاشير'}</div>
-          <button class="nav-item" id="logoutBtn" style="color:#ffd7d7"><span class="ico">${PP.svg('logout',18)}</span> خروج</button>
+          <button class="nav-item danger" id="logoutBtn"><span class="ico">${PP.svg('logout',18)}</span> خروج</button>
         </div>
       </aside>
       <div class="main">

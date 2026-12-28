@@ -13,7 +13,7 @@
   }
 
   function row(r, kind) {
-    const tone = kind === 'expired' ? 'var(--danger)' : kind === 'soon' ? 'var(--warn, #b45309)' : 'inherit';
+    const tone = kind === 'expired' ? 'var(--danger)' : kind === 'soon' ? 'var(--warn)' : 'inherit';
     return `<tr>
       <td><b>${PP.esc(r.productName)}</b></td>
       <td class="small">${PP.esc(r.batchNo || '—')}</td>
@@ -47,7 +47,7 @@
     <div class="alert info">البيع بيسحب من التشغيلة الأقرب للانتهاء الأول. لو صنف مش بيتتبع صلاحية، مفيش تشغيلات ليه.</div>
     <div class="grid c4">
       <div class="kpi danger"><div class="lbl">منتهي</div><div class="val">${t.expiredCount}</div><div class="small muted">${PP.money(t.expiredValue)} ${cur}</div></div>
-      <div class="kpi"><div class="lbl">قرب ينتهي (${res.days} يوم)</div><div class="val">${t.soonCount}</div><div class="small muted">${PP.money(t.soonValue)} ${cur}</div></div>
+      <div class="kpi warn"><div class="lbl">قرب ينتهي (${res.days} يوم)</div><div class="val">${t.soonCount}</div><div class="small muted">${PP.money(t.soonValue)} ${cur}</div></div>
       <div class="kpi"><div class="lbl">تشغيلات بلا تاريخ</div><div class="val">${t.noDateCount}</div><div class="small muted">${PP.money(t.noDateValue)} ${cur}</div></div>
       <div class="kpi"><div class="lbl">مخزون بلا تشغيلة</div><div class="val">${t.looseCount}</div><div class="small muted">أصناف بتتبع الصلاحية</div></div>
     </div>
@@ -67,7 +67,7 @@
         ? `<div class="card" style="margin-top:14px"><h3>أصناف بتتبع الصلاحية وفيها مخزون مش متغطي بتشغيلة</h3>
       <div class="hint">ده مخزون قديم اتسجل قبل ما تشغيل الصلاحية يتفعّل. اعمل تسوية بالتاريخ عشان يبقى متتبع.</div>
       <div class="table-wrap"><table class="tbl"><thead><tr><th>الصنف</th><th class="num">المخزون</th><th class="num">المتغطي بتشغيلات</th><th class="num">الفارق</th></tr></thead><tbody>${res.loose
-        .map((r) => `<tr><td><b>${PP.esc(r.productName)}</b></td><td class="num">${PP.qty(r.stock)}</td><td class="num">${PP.qty(r.covered)}</td><td class="num" style="color:var(--warn, #b45309)">${PP.qty(r.gap)}</td></tr>`)
+        .map((r) => `<tr><td><b>${PP.esc(r.productName)}</b></td><td class="num">${PP.qty(r.stock)}</td><td class="num">${PP.qty(r.covered)}</td><td class="num" style="color:var(--warn)">${PP.qty(r.gap)}</td></tr>`)
         .join('')}</tbody></table></div></div>`
         : ''
     }`;

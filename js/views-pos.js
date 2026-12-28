@@ -174,7 +174,7 @@
       ${inCart ? `<span class="qty-badge">${PP.qty(inCart)}</span>` : ''}
       <div><div class="nm">${PP.esc(p.name)}</div>${
         p.expiryHint && p.expiryHint.expiry && p.expiryHint.days != null && p.expiryHint.days <= 30
-          ? `<div class="st" style="color:${p.expiryHint.days < 0 ? 'var(--danger)' : 'var(--warn, #b45309)'}">${p.expiryHint.days < 0 ? 'منتهي' : 'صلاحية'} ${PP.esc(p.expiryHint.expiry)}</div>`
+          ? `<div class="st" style="color:${p.expiryHint.days < 0 ? 'var(--danger)' : 'var(--warn)'}">${p.expiryHint.days < 0 ? 'منتهي' : 'صلاحية'} ${PP.esc(p.expiryHint.expiry)}</div>`
           : ''
       }</div>
       <div>
@@ -229,7 +229,7 @@
           return `<div class="cline">
           <div><div class="nm">${PP.esc(l.name)}</div>${unitSel}${
             l.expiry && l.expiryDays != null && l.expiryDays <= 30
-              ? `<div class="small" style="color:${l.expiryDays < 0 ? 'var(--danger)' : 'var(--warn, #b45309)'}">${l.expiryDays < 0 ? 'منتهي' : 'صلاحية'} ${PP.esc(l.expiry)}</div>`
+              ? `<div class="small" style="color:${l.expiryDays < 0 ? 'var(--danger)' : 'var(--warn)'}">${l.expiryDays < 0 ? 'منتهي' : 'صلاحية'} ${PP.esc(l.expiry)}</div>`
               : ''
           }</div>
           <div><input class="qtyIn" data-i="${i}" type="number" step="0.001" min="0" value="${l.qty}"></div>
@@ -307,7 +307,7 @@
         <div class="cart-head">
           <b>الفاتورة</b><span class="muted small" id="cartCount"></span>
           <div class="spacer" style="flex:1"></div>
-          <select class="pill" id="listSel" title="قائمة الأسعار" style="border:1px solid var(--line);background:#f8fafc">
+          <select class="pill" id="listSel" title="قائمة الأسعار" style="border:1px solid var(--line);background:var(--surface-2)">
             ${(PP.state.settings.priceLists || [{ id: 'retail', name: 'قطاعي' }]).map((l) => `<option value="${l.id}" ${l.id === state.priceList ? 'selected' : ''}>${PP.esc(l.name)}</option>`).join('')}
           </select>
           <button class="pill" id="printerBtn" title="طريقة الطباعة">${({ screen: 'بدون طابعة', thermal80: '80 مم', thermal58: '58 مم', a4: 'A4' })[(PP.state.settings && PP.state.settings.printMode) || 'screen']}</button>
@@ -591,7 +591,7 @@
             const c = state.customers.find((x) => x.id === state.customerId);
             mm.body.querySelector('#payBody').innerHTML = `
               <div class="alert info">الفاتورة هتتسجل على حساب العميل كمديونية.</div>
-              <div class="field"><label>العميل</label><div class="input" style="background:#f8fafc">${PP.esc(c ? c.name : 'مفيش عميل مختار')}</div></div>
+              <div class="field"><label>العميل</label><div class="input" style="background:var(--surface-2)">${PP.esc(c ? c.name : 'مفيش عميل مختار')}</div></div>
               <div class="field"><label>مدفوع دلوقتي (اختياري)</label><input class="input" id="paid" type="number" step="0.01" value="0"></div>
               <div class="sumrow total"><span>المتبقي على العميل</span><span id="due">${PP.money(t.total)}</span></div>`;
             const paid = mm.body.querySelector('#paid');
