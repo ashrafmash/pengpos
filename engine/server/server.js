@@ -31,6 +31,7 @@ require('./routes/sales').register(router);
 require('./routes/reports').register(router);
 require('./routes/admin').register(router);
 require('./routes/stocktake').register(router);
+require('./routes/dayclose').register(router);
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -358,7 +359,17 @@ const server = http.createServer(async (req, res) => {
         if (!sess) throw new ApiError(404, 'الوردية غير موجودة');
         if (!sess.summary) sess.summary = logic.sessionSummary(db, sess);
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-        res.end(print.cashHTML(sess, settings));
+        res.end(print.cashHTML(sess, settings, { mode: url.searchParams.get('mode') || '' }));
+        return;
+      }
+      if (pathname.startsWith('/print/day/')) {
+        const did = pathname.split('/')[3];
+        const doc = (db.dayCloses || []).find((d) => d.id === did);
+        if (!doc) throw new ApiError(404, 'إغلاق اليوم غير موجود');
+        const closing = require('./lib/closing');
+        const full = Object.assign({}, doc, { totals: doc.totals || closing.dayTotals(db, doc.day) });
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(print.dayHTML(full, settings, { mode: url.searchParams.get('mode') || '' }));
         return;
       }
       res.writeHead(404);

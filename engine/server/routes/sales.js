@@ -203,6 +203,25 @@ function register(r) {
     return { ok: true };
   });
 
+  // ---------- other income ----------
+  r.get('/api/incomes', (ctx) => {
+    const from = ctx.query.get('from') || '';
+    const to = ctx.query.get('to') || '';
+    let list = ctx.db.incomes.slice();
+    if (from || to) list = inRange(list, from, to);
+    const total = r2(list.reduce((s, i) => s + num(i.amount), 0));
+    return { incomes: list.slice(0, 500), total };
+  });
+
+  r.post('/api/incomes', (ctx) => {
+    if (ctx.user.role !== 'owner' && !(ctx.user.perms && ctx.user.perms.expenses)) {
+      throw new ApiError(403, 'مالكش صلاحية تسجيل الإيرادات');
+    }
+    const inc = logic.addIncome(ctx.db, ctx.user, ctx.body || {});
+    ctx.store.save();
+    return { income: inc };
+  });
+
   // ---------- purchases ----------
   r.get('/api/purchases', (ctx) => {
     const from = ctx.query.get('from') || '';

@@ -234,43 +234,219 @@ function quoteHTML(job, settings) {
   </body></html>`;
 }
 
-function cashHTML(sess, settings) {
-  const s = sess.summary || {};
+const METHOD_LABEL = { cash: 'نقدي', card: 'كارت / فيزا', wallet: 'محفظة إلكترونية', credit: 'آجل' };
+
+function money2(n) {
+  return money(r2(num(n)));
+}
+
+// إيصال الوردية: X للوردية اللي لسه مفتوحة، وZ بعد التقفيل.
+// على 80/58 مم بيطلع كالمعتاد، وعلى A4 بيطلع ورقة فيها جدولين واضحين.
+function cashHTML(sess, settings, opts) {
+  const o = opts || {};
+  const mode = resolveMode(settings, o.mode);
+  const thermal = mode === 'thermal80' || mode === 'thermal58';
+  const widthMm = mode === 'thermal58' ? 58 : 80;
   const currency = settings.currency || 'ج.م';
-  const rows = [
-    ['رصيد البداية', s.openingFloat],
-    ['مبيعات نقدية', s.cashSales],
-    ['تحصيلات آجلة', s.collectionsTotal],
-    ['مرتجعات نقدية', -(s.returnsTotal || 0)],
-    ['مصروفات', -(s.expensesTotal || 0)],
-    ['مدفوعات موردين', -(s.supplierPaid || 0)],
-    ['مشتريات نقدية', -(s.purchasesPaid || 0)],
+  const s = sess.summary || {};
+  const isZ = !!sess.closedAt;
+  const title = isZ ? 'إيصال تقفيل وردية (Z)' : 'تقرير وردية مفتوحة (X)';
+  const by = (k) => (s.byMethod && s.byMethod[k]) || { sales: 0, returns: 0, count: 0 };
+  const diff = sess.difference == null ? null : r2(sess.difference);
+  const diffLabel = diff == null ? '' : Math.abs(diff) < 0.01 ? 'مطابق' : diff < 0 ? 'عجز' : 'زيادة';
+  const expenses = (s.expenses || []).map((e) => `<div class="row"><span>${esc(e.category)}${e.note ? ' — ' + esc(e.note) : ''}</span><span>${money2(e.amount)}</span></div>`).join('');
+
+  const cashRows = [
+    ['رصيد البداية', money2(s.openingFloat)],
+    ['نقدي داخل الدرج', money2(s.cashIn)],
+    ['نقدي خارج الدرج', '- ' + money2(s.cashOut)],
   ]
-    .map(([k, v]) => `<tr><td>${k}</td><td>${money(v || 0)}</td></tr>`)
+    .map(([k, v]) => `<div class="row"><span>${k}</span><span>${v}</span></div>`)
     .join('');
-  return `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><title>تقفيل ${esc(sess.id)}</title>
+
+  const methodRows = ['cash', 'card', 'wallet', 'credit']
+    .map((k) => {
+      const m = by(k);
+      if (!m.sales && !m.returns) return '';
+      return `<div class="row"><span>${METHOD_LABEL[k]}</span><span>${money2(m.sales)}${m.returns ? ' — مرتجع ' + money2(m.returns) : ''}</span></div>`;
+    })
+    .join('');
+
+  const denoms = (sess.denoms || [])
+    .map((d) => `<div class="row"><span>${qty(d.value)} × ${d.qty}</span><span>${money2(d.amount)}</span></div>`)
+    .join('');
+
+  const body = `
+    <div class="center big">${esc(settings.shopName)}</div>
+    ${settings.phone ? `<div class="center muted">ت: ${esc(settings.phone)}</div>` : ''}
+    <div class="center">${title}</div>
+    <hr>
+    <div class="row"><span>الوردية</span><span>${esc(sess.no || '')}</span></div>
+    <div class="row"><span>الكاشير</span><span>${esc(sess.openedByName || '')}</span></div>
+    <div class="row"><span>من</span><span>${fmtDate(sess.openedAt)}</span></div>
+    <div class="row"><span>إلى</span><span>${sess.closedAt ? fmtDate(sess.closedAt) : 'لسه مفتوحة'}</span></div>
+    <hr>
+    <div class="row"><span>عدد الفواتير</span><span>${num(s.salesCount)}</span></div>
+    <div class="row"><span>إجمالي المبيعات</span><span>${money2(s.salesTotal)} ${esc(currency)}</span></div>
+    <div class="row"><span>خصومات</span><span>${money2(s.discountsTotal)}</span></div>
+    <div class="row"><span>مرتجعات (${num(s.returnsCount)})</span><span>- ${money2(s.returnsTotal)}</span></div>
+    <hr>
+    <div class="muted">حسب طريقة الدفع</div>
+    ${methodRows || '<div class="row"><span>مفيش مبيعات</span><span>0.00</span></div>'}
+    ${by('credit').sales ? `<div class="row muted"><span>مدفوع من الآجل</span><span>${money2(s.creditPaid)}</span></div>` : ''}
+    <hr>
+    <div class="muted">حركة الدرج</div>
+    ${cashRows}
+    ${expenses ? `<div class="muted">مصروفات من الدرج</div>${expenses}` : ''}
+    <div class="row"><span>تحصيلات من العملاء</span><span>${money2(s.collectionsTotal)}</span></div>
+    <hr>
+    <div class="row big"><span>المتوقع</span><span>${money2(sess.expected != null ? sess.expected : s.expected)} ${esc(currency)}</span></div>
+    ${isZ ? `<div class="row big"><span>المعدود</span><span>${money2(sess.counted)}</span></div>
+    <div class="row big"><span>الفرق${diffLabel ? ' (' + diffLabel + ')' : ''}</span><span>${diff > 0 ? '+' : ''}${money2(diff)}</span></div>` : ''}
+    ${isZ && denoms ? `<hr><div class="muted">الفكة المعدودة</div>${denoms}` : ''}
+    ${sess.reason ? `<div class="muted">السبب: ${esc(sess.reason)}</div>` : ''}
+    ${isZ && sess.variance ? `<div class="muted">اتسجل ${sess.variance.kind === 'shortage' ? 'مصروف عجز' : 'إيراد زيادة'} ${esc(sess.variance.no || '')}</div>` : ''}
+    ${!isZ ? `<div class="muted">دي معاينة قبل التقفيل — الأرقام بتتغير لحد ما تقفل الوردية.</div>` : ''}
+    <hr>
+    <div class="row" style="margin-top:14px"><span>توقيع الكاشير</span><span>توقيع المسؤول</span></div>
+    <div class="row muted" style="margin-top:18px"><span>____________</span><span>____________</span></div>`;
+
+  if (thermal) {
+    return `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><title>${title} ${esc(sess.no || '')}</title>
   <style>${baseCss(settings)}
-  @page{size:${settings.printMode === 'a4' ? 'A4' : (settings.receiptWidth === 58 ? '58mm' : '80mm')} auto;margin:${settings.printMode === 'a4' ? '14mm' : '3mm'}}
-  body{width:${settings.printMode === 'a4' ? '100%' : (settings.receiptWidth === 58 ? '58mm' : '80mm')};font-size:12px}
+  @page{size:${widthMm}mm auto;margin:3mm}
+  body{width:${widthMm}mm;font-size:12px}
   .sheet{padding:2mm}
-  table{width:100%}td{padding:3px 0;border-bottom:1px dotted #bbb}
+  hr{border:0;border-top:1px dashed #333;margin:5px 0}
+  .row{display:flex;justify-content:space-between;gap:6px;padding:1px 0}
+  .big{font-size:1.12em;font-weight:700}
+  .muted{color:#444;font-size:.92em;margin-top:3px}
   </style></head><body>
   <div class="toolbar"><button onclick="window.print()">طباعة</button><button onclick="window.close()">إغلاق</button></div>
-  <div class="sheet">
+  <div class="sheet">${body}</div></body></html>`;
+  }
+
+  return `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><title>${title} ${esc(sess.no || '')}</title>
+  <style>${baseCss(settings)}
+  @page{size:A4;margin:14mm}
+  body{font-size:13px;background:#f3f4f6}
+  .sheet{width:180mm;background:#fff;padding:10mm;border-radius:6px}
+  hr{border:0;border-top:1px solid #d0d7de;margin:10px 0}
+  .row{display:flex;justify-content:space-between;gap:10px;padding:3px 0}
+  .big{font-size:1.15em;font-weight:700}
+  .muted{color:#555;margin-top:6px}
+  @media print{body{background:#fff}.sheet{width:auto;padding:0;border-radius:0}}
+  </style></head><body>
+  <div class="toolbar"><button onclick="window.print()">طباعة / حفظ PDF</button><button onclick="window.close()">إغلاق</button></div>
+  <div class="sheet">${body}</div></body></html>`;
+}
+
+// تقرير إغلاق اليوم (Z) — ورقة A4 أو 80 مم.
+function dayHTML(doc, settings, opts) {
+  const o = opts || {};
+  const mode = resolveMode(settings, o.mode);
+  const thermal = mode === 'thermal80' || mode === 'thermal58';
+  const widthMm = mode === 'thermal58' ? 58 : 80;
+  const currency = settings.currency || 'ج.م';
+  const t = doc.totals || {};
+  const by = (k) => (t.byMethod && t.byMethod[k]) || { sales: 0, returns: 0, count: 0 };
+  const shiftRows = (t.shifts || [])
+    .map(
+      (s) => `<tr><td>${esc(s.no || '')}</td><td>${esc(s.cashier || '')}</td><td>${fmtDate(s.openedAt)}</td><td>${s.closedAt ? fmtDate(s.closedAt) : 'مفتوحة'}</td>
+      <td class="n">${money2(s.openingFloat)}</td><td class="n">${money2(s.expected)}</td><td class="n">${s.counted == null ? '—' : money2(s.counted)}</td>
+      <td class="n">${s.difference == null ? '—' : money2(s.difference)}</td></tr>`
+    )
+    .join('');
+  const methodRows = ['cash', 'card', 'wallet', 'credit']
+    .map((k) => `<tr><td>${METHOD_LABEL[k]}</td><td class="n">${money2(by(k).sales)}</td><td class="n">${money2(by(k).returns)}</td><td class="n">${by(k).count}</td></tr>`)
+    .join('');
+  const expenseRows = (t.expenses || []).map((e) => `<tr><td>${esc(e.category)}</td><td>${esc(e.note || '')}</td><td class="n">${money2(e.amount)}</td></tr>`).join('');
+
+  const lines = [
+    ['عدد الفواتير', num(t.salesCount)],
+    ['إجمالي المبيعات', money2(t.salesTotal) + ' ' + currency],
+    ['خصومات', money2(t.discountsTotal)],
+    ['مرتجعات (' + num(t.returnsCount) + ')', '- ' + money2(t.returnsTotal)],
+    ['صافي المبيعات', money2(t.netSales)],
+    ['تحصيلات من العملاء', money2(t.collectionsTotal)],
+    ['مصروفات', '- ' + money2(t.expensesTotal)],
+    ['مدفوعات موردين', '- ' + money2(t.supplierPaid)],
+    ['مشتريات نقدية', '- ' + money2(t.purchasesPaid)],
+    ['عجز ورديات', '- ' + money2(t.varianceShortage)],
+    ['زيادة ورديات', money2(t.varianceOverage)],
+    ['رصيد بداية اليوم', money2(t.openingCash)],
+    ['الكاش داخل', money2(t.cashIn)],
+    ['الكاش خارج', '- ' + money2(t.cashOut)],
+    ['المعدود في آخر وردية', t.closingCash == null ? '—' : money2(t.closingCash)],
+  ]
+    .map(([k, v]) => `<div class="row"><span>${k}</span><span>${v}</span></div>`)
+    .join('');
+
+  const head = `
     <div class="center big">${esc(settings.shopName)}</div>
-    <div class="center">تقفيل وردية</div>
+    ${settings.phone ? `<div class="center muted">ت: ${esc(settings.phone)}</div>` : ''}
+    <div class="center">تقرير إغلاق يوم — Z</div>
     <hr>
-    <div>فتح: ${fmtDate(sess.openedAt)} - ${esc(sess.openedByName || '')}</div>
-    <div>قفل: ${fmtDate(sess.closedAt)} - ${esc(sess.closedByName || '')}</div>
+    <div class="row"><span>اليوم</span><span>${esc(doc.day)}</span></div>
+    <div class="row"><span>رقم المستند</span><span>${esc(doc.no || '')}</span></div>
+    <div class="row"><span>اتقفل</span><span>${fmtDate(doc.closedAt)}</span></div>
+    <div class="row"><span>بواسطة</span><span>${esc(doc.closedByName || '')}</span></div>
+    <hr>`;
+
+  const tail = `
     <hr>
-    <table>${rows}</table>
-    <hr>
-    <div class="row big"><span>المتوقع</span><span>${money(sess.expected)} ${esc(currency)}</span></div>
-    <div class="row"><span>الموجود</span><span>${money(sess.counted)}</span></div>
-    <div class="row"><span>الفرق</span><span>${money(sess.difference)}</span></div>
-    ${sess.note ? `<div class="muted">${esc(sess.note)}</div>` : ''}
-  </div>
-  </body></html>`;
+    <div class="row" style="margin-top:14px"><span>توقيع المسؤول</span><span>توقيع المالك</span></div>
+    <div class="row muted" style="margin-top:18px"><span>____________</span><span>____________</span></div>`;
+
+  if (thermal) {
+    const shiftLines = (t.shifts || [])
+      .map((s) => `<div class="row"><span>${esc(s.no || '')} ${esc(s.cashier || '')}</span><span>${money2(s.counted == null ? s.expected : s.counted)}</span></div>`)
+      .join('');
+    return `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><title>إغلاق ${esc(doc.day)}</title>
+  <style>${baseCss(settings)}
+  @page{size:${widthMm}mm auto;margin:3mm}
+  body{width:${widthMm}mm;font-size:12px}
+  .sheet{padding:2mm}
+  hr{border:0;border-top:1px dashed #333;margin:5px 0}
+  .row{display:flex;justify-content:space-between;gap:6px;padding:1px 0}
+  .big{font-size:1.12em;font-weight:700}
+  .muted{color:#444;font-size:.92em;margin-top:3px}
+  </style></head><body>
+  <div class="toolbar"><button onclick="window.print()">طباعة</button><button onclick="window.close()">إغلاق</button></div>
+  <div class="sheet">${head}
+    <div class="muted">الورديات</div>${shiftLines || '<div>مفيش ورديات</div>'}
+    <hr>${lines}${tail}</div></body></html>`;
+  }
+
+  return `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><title>إغلاق ${esc(doc.day)}</title>
+  <style>${baseCss(settings)}
+  @page{size:A4;margin:12mm}
+  body{font-size:12.5px;background:#f3f4f6}
+  .sheet{width:186mm;background:#fff;padding:9mm;border-radius:6px}
+  h2{font-size:14px;margin:16px 0 6px;border-bottom:2px solid #1f6feb;padding-bottom:4px}
+  table.data{width:100%;border-collapse:collapse}
+  table.data th,table.data td{border:1px solid #d0d7de;padding:4px 6px;text-align:right}
+  table.data th{background:#eef2f7}
+  td.n{text-align:left;white-space:nowrap}
+  hr{border:0;border-top:1px solid #d0d7de;margin:8px 0}
+  .row{display:flex;justify-content:space-between;gap:10px;padding:2px 0}
+  .big{font-size:1.15em;font-weight:700}
+  .muted{color:#555;margin-top:4px}
+  @media print{body{background:#fff}.sheet{width:auto;padding:0;border-radius:0}}
+  </style></head><body>
+  <div class="toolbar"><button onclick="window.print()">طباعة / حفظ PDF</button><button onclick="window.close()">إغلاق</button></div>
+  <div class="sheet">${head}
+    <h2>الورديات</h2>
+    <table class="data"><thead><tr><th>الوردية</th><th>الكاشير</th><th>من</th><th>إلى</th><th>بداية</th><th>متوقع</th><th>معدود</th><th>الفرق</th></tr></thead>
+    <tbody>${shiftRows || '<tr><td colspan="8">مفيش ورديات في اليوم ده</td></tr>'}</tbody></table>
+    <h2>حسب طريقة الدفع</h2>
+    <table class="data"><thead><tr><th>الطريقة</th><th>مبيعات</th><th>مرتجعات</th><th>عدد الفواتير</th></tr></thead><tbody>${methodRows}</tbody></table>
+    <h2>ملخص اليوم</h2>
+    ${lines}
+    <h2>المصروفات</h2>
+    <table class="data"><thead><tr><th>البند</th><th>ملاحظة</th><th>المبلغ</th></tr></thead><tbody>${expenseRows || '<tr><td colspan="3">مفيش مصروفات</td></tr>'}</tbody></table>
+    ${(doc.reopenings || []).length ? `<h2>إعادة فتح</h2>${doc.reopenings.map((x) => `<div class="row"><span>${fmtDate(x.at)} — ${esc(x.name || '')}</span><span>${esc(x.reason || '')}</span></div>`).join('')}` : ''}
+    ${tail}</div></body></html>`;
 }
 
 function stocktakeHTML(st, settings) {
@@ -393,4 +569,4 @@ function statementHTML(st, settings) {
   </body></html>`;
 }
 
-module.exports = { receiptHTML, reportHTML, quoteHTML, cashHTML, stocktakeHTML, statementHTML, resolveMode };
+module.exports = { receiptHTML, reportHTML, quoteHTML, cashHTML, dayHTML, stocktakeHTML, statementHTML, resolveMode };

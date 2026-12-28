@@ -3,6 +3,7 @@
 const { ApiError } = require('./router');
 const { r2, num, id, nowISO, daysToExpiry, localDay } = require('./util');
 const shoptypes = require('../shoptypes');
+const closing = require('./closing');
 
 function modulesOf(db) {
   const t = shoptypes.get(db.settings.shopType);
@@ -49,7 +50,7 @@ function listOf(db, listId) {
 }
 
 function currentSession(db) {
-  return db.cashSessions.find((s) => !s.closedAt) || null;
+  return closing.currentSession(db);
 }
 
 
@@ -334,12 +335,13 @@ function applySaleStock(db, sale, dir, user) {
 }
 
 function createSale(db, user, payload) {
+  closing.assertDayOpen(db);
   const list = listOf(db, payload.priceList || payload.tier || 'retail');
   const tier = list.id;
   const lines = normalizeLines(db, payload.lines, tier, user);
   const { subtotal, discount, tax, total } = saleTotals(db, lines, payload.discountType, payload.discountValue, payload.taxEnabled);
 
-  let method = payload.method === 'credit' ? 'credit' : 'cash';
+  let method = closing.normMethod(payload.method);
   let customer = null;
   if (payload.customerId) {
     customer = byId(db.customers, payload.customerId);
@@ -364,8 +366,8 @@ function createSale(db, user, payload) {
   }
 
   let paid = payload.paid != null && payload.paid !== '' ? r2(num(payload.paid)) : total;
-  if (method === 'cash') paid = Math.max(paid, 0);
-  if (method === 'credit') paid = Math.min(paid, total);
+  if (method === 'credit') paid = Math.min(Math.max(paid, 0), total);
+  else paid = total;
   const due = method === 'credit' ? r2(total - paid) : 0;
 
   const sess = currentSession(db);
@@ -389,7 +391,7 @@ function createSale(db, user, payload) {
     discountValue: num(payload.discountValue),
     tax,
     total,
-    paid: method === 'credit' ? paid : total,
+    paid,
     due,
     method,
     note: String(payload.note || '').slice(0, 300),
@@ -405,6 +407,7 @@ function createSale(db, user, payload) {
 }
 
 function holdSale(db, user, payload) {
+  closing.assertDayOpen(db);
   const list = listOf(db, payload.priceList || payload.tier || 'retail');
   const lines = normalizeLines(db, payload.lines, list.id, user);
   const { subtotal, discount, tax, total } = saleTotals(db, lines, payload.discountType, payload.discountValue, payload.taxEnabled);
@@ -442,14 +445,15 @@ function holdSale(db, user, payload) {
 }
 
 function completeHeld(db, user, saleId, payload) {
+  closing.assertDayOpen(db);
   const sale = byId(db.sales, saleId);
   if (!sale || sale.status !== 'held') throw new ApiError(404, 'الفاتورة المعلّقة غير موجودة');
   const lines = normalizeLines(db, payload.lines || sale.lines.map((l) => ({ productId: l.productId, unit: l.unit, qty: l.qty, price: l.price, discount: l.discount })), sale.priceList || sale.tier, user);
   const { subtotal, discount, tax, total } = saleTotals(db, lines, payload.discountType, payload.discountValue, payload.taxEnabled);
-  const method = payload.method === 'credit' ? 'credit' : 'cash';
+  const method = closing.normMethod(payload.method);
   let customer = payload.customerId ? byId(db.customers, payload.customerId) : sale.customerId ? byId(db.customers, sale.customerId) : null;
   if (method === 'credit' && !customer) throw new ApiError(400, 'لازم تختار عميل للبيع بالأجل');
-  const paid = method === 'credit' ? r2(num(payload.paid, total)) : total;
+  const paid = method === 'credit' ? r2(Math.min(num(payload.paid, total), total)) : total;
   const due = method === 'credit' ? r2(total - paid) : 0;
 
   sale.lines = lines;
@@ -458,7 +462,7 @@ function completeHeld(db, user, saleId, payload) {
   sale.tax = tax;
   sale.total = total;
   sale.method = method;
-  sale.paid = method === 'credit' ? paid : total;
+  sale.paid = paid;
   sale.due = due;
   sale.status = 'completed';
   sale.at = nowISO();
@@ -493,6 +497,7 @@ function remainingQty(db, sale, index) {
 }
 
 function returnSale(db, user, saleId, payload) {
+  closing.assertDayOpen(db);
   const orig = byId(db.sales, saleId);
   if (!orig || orig.status !== 'completed' || orig.type !== 'sale') throw new ApiError(404, 'الفاتورة غير موجودة');
   const wanted = Array.isArray(payload.lines) && payload.lines.length
@@ -562,7 +567,7 @@ function returnSale(db, user, saleId, payload) {
     total,
     paid: total,
     due: 0,
-    method: orig.method === 'credit' ? 'credit' : 'cash',
+    method: closing.normMethod(orig.method),
     note: String(payload.note || 'استرجاع').slice(0, 300),
     sessionId: currentSession(db) ? currentSession(db).id : null,
     returnOf: orig.id,
@@ -592,6 +597,7 @@ function returnSale(db, user, saleId, payload) {
 function voidSale(db, user, saleId) {
   const sale = byId(db.sales, saleId);
   if (!sale) throw new ApiError(404, 'الفاتورة غير موجودة');
+  closing.assertDayOpen(db, sale.at);
   if (sale.status === 'voided') throw new ApiError(400, 'الفاتورة ملغية بالفعل');
   if (sale.status === 'held') {
     sale.status = 'voided';
@@ -612,6 +618,7 @@ function voidSale(db, user, saleId) {
 // ---------- purchases ----------
 
 function createPurchase(db, user, payload) {
+  closing.assertDayOpen(db);
   const supplier = payload.supplierId ? byId(db.suppliers, payload.supplierId) : null;
   if (!Array.isArray(payload.lines) || !payload.lines.length) throw new ApiError(400, 'أمر الشراء فاضي');
   const lines = payload.lines.map((raw) => {
@@ -694,6 +701,7 @@ function remainingPurchaseQty(db, purchase, index) {
 // مرتجع مشتريات: البضاعة تخرج من المخزون، ومتوسط التكلفة يرجع زي ما كان،
 // ورصيد المورد يقل بقيمة المرتجع.
 function returnPurchase(db, user, purchaseId, payload) {
+  closing.assertDayOpen(db);
   const orig = byId(db.purchases, purchaseId);
   if (!orig) throw new ApiError(404, 'أمر الشراء غير موجود');
   if (!Array.isArray(orig.lines) || !orig.lines.length) throw new ApiError(400, 'أمر الشراء فاضي');
@@ -783,6 +791,7 @@ function returnPurchase(db, user, purchaseId, payload) {
 // ---------- production ----------
 
 function produce(db, user, payload) {
+  closing.assertDayOpen(db);
   const out = productOr404(db, payload.productId);
   const qtyOut = num(payload.qty);
   if (qtyOut <= 0) throw new ApiError(400, 'الكمية لازم تكون أكبر من صفر');
@@ -841,6 +850,7 @@ function produce(db, user, payload) {
 // ---------- money ----------
 
 function collectFromCustomer(db, user, customerId, payload) {
+  closing.assertDayOpen(db);
   const c = byId(db.customers, customerId);
   if (!c) throw new ApiError(404, 'العميل غير موجود');
   const amount = r2(num(payload.amount));
@@ -865,6 +875,7 @@ function collectFromCustomer(db, user, customerId, payload) {
 }
 
 function paySupplier(db, user, supplierId, payload) {
+  closing.assertDayOpen(db);
   const s = byId(db.suppliers, supplierId);
   if (!s) throw new ApiError(404, 'المورد غير موجود');
   const amount = r2(num(payload.amount));
@@ -888,6 +899,7 @@ function paySupplier(db, user, supplierId, payload) {
 }
 
 function addExpense(db, user, payload) {
+  closing.assertDayOpen(db);
   const amount = r2(num(payload.amount));
   if (amount <= 0) throw new ApiError(400, 'المبلغ لازم يكون أكبر من صفر');
   const ex = {
@@ -906,88 +918,40 @@ function addExpense(db, user, payload) {
   return ex;
 }
 
-function sessionSummary(db, sess) {
-  const from = new Date(sess.openedAt).getTime();
-  const to = sess.closedAt ? new Date(sess.closedAt).getTime() : Date.now();
-  const inWin = (d) => {
-    const t = new Date(d).getTime();
-    return t >= from && t <= to;
+// الوردية وإغلاق اليوم انتقلوا لـ closing.js — هنا بس الاختصارات عشان باقي
+// الكود القديم يفضل شغال زي ما هو.
+function addIncome(db, user, payload) {
+  closing.assertDayOpen(db);
+  const amount = r2(num(payload.amount));
+  if (amount <= 0) throw new ApiError(400, 'المبلغ لازم يكون أكبر من صفر');
+  const inc = {
+    id: id('i'),
+    no: db.noSeq('income', 'I'),
+    at: payload.at ? new Date(payload.at).toISOString() : nowISO(),
+    userId: user.id,
+    userName: user.name,
+    category: String(payload.category || 'إيرادات أخرى').slice(0, 80),
+    amount,
+    note: String(payload.note || '').slice(0, 300),
+    sessionId: currentSession(db) ? currentSession(db).id : null,
+    refType: '',
+    refId: null,
   };
-  const sales = db.sales.filter((s) => s.status === 'completed' && inWin(s.at));
-  const cashSales = sales.filter((s) => s.type === 'sale' && s.method === 'cash');
-  const creditSales = sales.filter((s) => s.type === 'sale' && s.method === 'credit');
-  const returns = sales.filter((s) => s.type === 'return');
-  const expenses = db.expenses.filter((e) => inWin(e.at));
-  const collections = db.payments.filter((p) => inWin(p.at));
-  const supplierPays = db.supplierPayments.filter((p) => inWin(p.at));
-  const purchases = db.purchases.filter((p) => inWin(p.at));
+  db.incomes.unshift(inc);
+  db.logAudit(user, 'income', `${inc.category} - ${amount}`);
+  return inc;
+}
 
-  const sum = (arr, f) => r2(arr.reduce((s, x) => s + num(f(x)), 0));
-  // Cash actually received: full cash invoices + the paid part of credit invoices + collections.
-  const cashIn =
-    sum(cashSales, (s) => s.total) + sum(creditSales, (s) => s.paid) + sum(collections, (p) => p.amount) + num(sess.openingFloat);
-  const cashOut =
-    sum(returns.filter((r) => r.method === 'cash'), (r) => r.total) +
-    sum(expenses, (e) => e.amount) +
-    sum(supplierPays, (p) => p.amount) +
-    sum(purchases, (p) => p.paid);
-  const expected = r2(cashIn - cashOut);
-  return {
-    salesCount: sales.filter((s) => s.type === 'sale').length,
-    salesTotal: sum(sales.filter((s) => s.type === 'sale'), (s) => s.total),
-    cashSales: sum(cashSales, (s) => s.total),
-    creditSales: sum(creditSales, (s) => s.total),
-    creditDue: sum(creditSales, (s) => s.due),
-    creditPaid: sum(creditSales, (s) => s.paid),
-    returnsTotal: sum(returns, (r) => r.total),
-    expensesTotal: sum(expenses, (e) => e.amount),
-    collectionsTotal: sum(collections, (p) => p.amount),
-    supplierPaid: sum(supplierPays, (p) => p.amount),
-    purchasesTotal: sum(purchases, (p) => p.total),
-    purchasesPaid: sum(purchases, (p) => p.paid),
-    cashIn: r2(cashIn),
-    cashOut: r2(cashOut),
-    expected,
-    openingFloat: r2(sess.openingFloat),
-  };
+function sessionSummary(db, sess) {
+  return closing.sessionSummary(db, sess);
 }
 
 function openSession(db, user, payload) {
-  const open = currentSession(db);
-  if (open) throw new ApiError(400, 'فيه وردية مفتوحة بالفعل. اقفلها الأول.');
-  const sess = {
-    id: id('cs'),
-    openedAt: nowISO(),
-    openedBy: user.id,
-    openedByName: user.name,
-    openingFloat: r2(num(payload.openingFloat)),
-    closedAt: null,
-    closedBy: null,
-    closedByName: '',
-    counted: null,
-    expected: null,
-    difference: null,
-    note: '',
-  };
-  db.cashSessions.unshift(sess);
-  db.logAudit(user, 'cash-open', String(sess.openingFloat));
-  return sess;
+  return closing.openSession(db, user, payload);
 }
 
 function closeSession(db, user, payload) {
-  const sess = currentSession(db);
-  if (!sess) throw new ApiError(400, 'مفيش وردية مفتوحة');
-  sess.closedAt = nowISO();
-  sess.closedBy = user.id;
-  sess.closedByName = user.name;
-  const s = sessionSummary(db, sess);
-  sess.expected = s.expected;
-  sess.counted = r2(num(payload.counted));
-  sess.difference = r2(sess.counted - s.expected);
-  sess.note = String(payload.note || '').slice(0, 300);
-  sess.summary = s;
-  db.logAudit(user, 'cash-close', `متوقع ${sess.expected} - موجود ${sess.counted}`);
-  return sess;
+  return closing.closeSession(db, user, payload);
 }
 
 module.exports = {
@@ -1024,9 +988,11 @@ module.exports = {
   collectFromCustomer,
   paySupplier,
   addExpense,
+  addIncome,
   openSession,
   closeSession,
   sessionSummary,
+  assertDayOpen: closing.assertDayOpen,
   saleTotals,
   normalizeLines,
 };

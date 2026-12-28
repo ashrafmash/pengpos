@@ -145,6 +145,7 @@ function register(r) {
     const s = ctx.db.stocktakes.find((x) => x.id === ctx.params.id);
     if (!s) throw new ApiError(404, 'الجرد غير موجود');
     if (s.status !== 'open') throw new ApiError(400, 'الجرد مش مفتوح');
+    logic.assertDayOpen(ctx.db);
     const reason = str((ctx.body || {}).reason, 200) || 'تسوية جرد';
     let posted = 0;
     for (const l of s.lines) {

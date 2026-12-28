@@ -48,6 +48,8 @@ const SCENARIOS = [
   { name: 'saleReturn', width: 412, height: 915, mobile: true },
   { name: 'stocktake', width: 412, height: 915, mobile: true },
   { name: 'shiftClose', width: 412, height: 915, mobile: true },
+  { name: 'dayClose', width: 412, height: 915, mobile: true },
+  { name: 'install', width: 412, height: 915, mobile: true },
   { name: 'purchaseReturn', width: 412, height: 915, mobile: true },
   { name: 'statement', width: 412, height: 915, mobile: true },
   { name: 'recovery', width: 412, height: 915, mobile: true },

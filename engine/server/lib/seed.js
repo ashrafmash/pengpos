@@ -4,7 +4,7 @@ const { hashSecret } = require('./auth');
 const shoptypes = require('../shoptypes');
 const { id, nowISO } = require('./util');
 
-const VERSION = 3;
+const VERSION = 4;
 
 const ALL_PERMS = {
   sales: true, returns: true, discounts: true, products: true, stock: true,
@@ -78,16 +78,18 @@ function seed({ shopName, shopType, ownerName, username, password, pin }) {
     purchases: [],
     purchaseReturns: [],
     expenses: [],
+    incomes: [],
     payments: [],
     supplierPayments: [],
     cashSessions: [],
+    dayCloses: [],
     stockMoves: [],
     jobs: [],
     productions: [],
     stocktakes: [],
     batches: [],
     audit: [],
-    counters: { sale: 0, purchase: 0, purchaseReturn: 0, job: 0, production: 0, expense: 0, stocktake: 0 },
+    counters: { sale: 0, purchase: 0, purchaseReturn: 0, job: 0, production: 0, expense: 0, income: 0, shift: 0, day: 0, stocktake: 0 },
   };
 }
 

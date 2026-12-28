@@ -40,6 +40,11 @@ class Store {
   hydrate() {
     const db = this.data;
     if (!db) return db;
+    // نسخة من إصدار قديم ممكن ينقصها مستند زي إغلاق اليوم
+    for (const k of ['expenses', 'incomes', 'cashSessions', 'dayCloses', 'payments', 'supplierPayments', 'purchaseReturns']) {
+      if (!Array.isArray(db[k])) db[k] = [];
+    }
+    if (!db.counters) db.counters = {};
     if (!Object.prototype.hasOwnProperty.call(db, 'noSeq')) {
       Object.defineProperty(db, 'noSeq', { value: (k, p) => this.nextNo(k, p), enumerable: false, configurable: true });
       Object.defineProperty(db, 'logAudit', { value: (u, a, d) => this.audit(u, a, d), enumerable: false, configurable: true });

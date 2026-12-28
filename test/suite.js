@@ -312,49 +312,145 @@
     return { title: 'الجرد والاعتماد', checks: checks };
   };
 
-  /* ---------- الوردية ---------- */
+  /* ---------- الوردية: عدّ بالفكة، فرق بيسجل، وردية واحدة ---------- */
   S.shiftClose = async function () {
     var checks = [];
+    function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+    function waitFor(fn, ms, what) {
+      var until = Date.now() + (ms || 6000);
+      return new Promise(function (resolve, reject) {
+        (function tick() {
+          var v = null;
+          try { v = fn(); } catch (e) { v = null; }
+          if (v) return resolve(v);
+          if (Date.now() > until) return reject(new Error('مستني ' + (what || 'العنصر') + ' وما ظهرش'));
+          setTimeout(tick, 60);
+        })();
+      });
+    }
     await setupShop();
     var p = await addProduct('عصير', 15, 10, 50);
+
     var opened = (await ok('POST', '/api/cash/open', { openingFloat: 100 })).session;
     eq(opened.openingFloat, 100, 'رصيد البداية');
-    checks.push('وردية اتفتحت بـ 100');
+    assert(/^W\d{3,}$/.test(opened.no || ''), 'رقم الوردية مش بصيغة صحيحة: ' + opened.no);
+    checks.push('وردية اتفتحت برقم ' + opened.no + ' ورصيد 100');
 
-    await sell([{ productId: p.id, unit: 'قطعة', qty: 2, price: 15 }]);
+    var second = await req('POST', '/api/cash/open', { openingFloat: 50 });
+    eq(second.status, 400, 'فتح وردية تانية والدرج مفتوح');
+    assert(/مفتوحة|الدرج/.test(String(second.data && second.data.error)), 'رسالة رفض الوردية التانية مش واضحة: ' + JSON.stringify(second.data));
+    checks.push('فتح وردية تانية مرفوض وبيقول مين ماسك الدرج');
+
+    // نقدي 30، كارت 15، محفظة 30، ومصروف 20 من الدرج
+    await sell([{ productId: p.id, unit: 'قطعة', qty: 2, price: 15 }], { method: 'cash' });
+    await sell([{ productId: p.id, unit: 'قطعة', qty: 1, price: 15 }], { method: 'card' });
+    await sell([{ productId: p.id, unit: 'قطعة', qty: 2, price: 15 }], { method: 'wallet' });
     await ok('POST', '/api/expenses', { category: 'نقل', amount: 20, note: 'مشوار' });
+
     var cur = await ok('GET', '/api/cash/current');
     eq(cur.summary.cashSales, 30, 'المبيعات النقدية في الوردية');
+    eq(cur.summary.cardSales, 15, 'مبيعات الكارت');
+    eq(cur.summary.walletSales, 30, 'مبيعات المحفظة');
     eq(cur.summary.expensesTotal, 20, 'المصروفات في الوردية');
-    eq(cur.summary.expected, 110, 'المتوقع في الدرج (100 + 30 - 20)');
-    checks.push('المتوقع في الدرج = 110 (100 + 30 - 20)');
+    eq(cur.summary.expected, 110, 'المتوقع في الدرج (100 + 30 نقدي - 20)');
+    checks.push('الكارت والمحفظة بره الدرج: المتوقع 110 = 100 + 30 نقدي - 20 مصروف');
 
-    var closed = (await ok('POST', '/api/cash/close', { counted: 110, note: '' })).session;
+    // فرق من غير سبب مرفوض
+    var noReason = await req('POST', '/api/cash/close', { denoms: [{ value: 100, qty: 1 }, { value: 20, qty: 1 }] });
+    eq(noReason.status, 400, 'تقفيل بفرق من غير سبب');
+    assert(/سبب/.test(String(noReason.data && noReason.data.error)), 'رسالة السبب مش واضحة: ' + JSON.stringify(noReason.data));
+    checks.push('الفرق من غير سبب مرفوض برسالة واضحة');
+
+    // مجموع الفكة مش مطابق للمبلغ المكتوب
+    var mismatch = await req('POST', '/api/cash/close', { denoms: [{ value: 100, qty: 1 }], counted: 130, note: 'فرق' });
+    eq(mismatch.status, 400, 'مجموع فكة مش مطابق');
+    checks.push('مجموع الفكة لازم يطابق المبلغ المكتوب');
+
+    var closed = (await ok('POST', '/api/cash/close', { denoms: [{ value: 100, qty: 1 }, { value: 20, qty: 1 }], note: 'زيادة فكة في الباقي' })).session;
     eq(closed.expected, 110, 'المتوقع عند القفل');
-    eq(closed.counted, 110, 'المعدود');
-    eq(closed.difference, 0, 'الفرق');
-    checks.push('تقفيل مطابق: الفرق صفر');
+    eq(closed.counted, 120, 'المعدود من الفكة');
+    eq(closed.difference, 10, 'الفرق');
+    assert(closed.denoms && closed.denoms.length === 2, 'تفاصيل الفكة ما اتخزنتش');
+    assert(closed.variance && closed.variance.kind === 'overage', 'الزيادة ما اتسجلتش كمستند');
+    checks.push('التقفيل بالفكة: متوقع 110، معدود 120، فرق +10 مسجل');
+
+    var inc = await ok('GET', '/api/incomes');
+    assert(inc.incomes.some(function (i) { return i.category === 'زيادة وردية' && i.amount === 10; }), 'الزيادة مش مسجلة كإيراد «زيادة وردية»');
+    checks.push('الزيادة اتسجلت إيراد «زيادة وردية» بـ 10 — مش اتشالت');
 
     var cur2 = await ok('GET', '/api/cash/current');
     assert(cur2.session === null, 'الوردية لسه مفتوحة بعد القفل');
-
-    // فاصل بسيط زي الاستخدام الحقيقي: الوردية التانية تبدأ بعد قفل الأولى بلحظة
-    await new Promise(function (r) { setTimeout(r, 30); });
-    var reopened = (await ok('POST', '/api/cash/open', { openingFloat: 0 })).session;
-    await sell([{ productId: p.id, unit: 'قطعة', qty: 2, price: 15 }]);
-    var closed2 = (await ok('POST', '/api/cash/close', { counted: 25, note: 'نقص' })).session;
-    eq(closed2.expected, 30, 'متوقع الوردية التانية');
-    eq(closed2.difference, -5, 'فرق الوردية التانية');
-    checks.push('عجز 5 محسوب كفرق سالب');
 
     var doubleClose = await req('POST', '/api/cash/close', { counted: 0 });
     eq(doubleClose.status, 400, 'قفل وردية مقفولة');
     checks.push('قفل وردية مقفولة مرفوض');
 
+    // وردية تانية بعجز 10 → مصروف عجز
+    await new Promise(function (r) { setTimeout(r, 30); });
+    var s2 = (await ok('POST', '/api/cash/open', { openingFloat: 0 })).session;
+    await sell([{ productId: p.id, unit: 'قطعة', qty: 2, price: 15 }]);
+    var closed2 = (await ok('POST', '/api/cash/close', { denoms: [{ value: 10, qty: 1 }, { value: 5, qty: 1 }], note: 'نقص فكة' })).session;
+    eq(closed2.expected, 30, 'متوقع الوردية التانية');
+    eq(closed2.counted, 15, 'معدود الوردية التانية');
+    eq(closed2.difference, -15, 'فرق الوردية التانية');
+    assert(closed2.variance && closed2.variance.kind === 'shortage', 'العجز ما اتسجلش كمستند');
+    var exps = await ok('GET', '/api/expenses');
+    assert(exps.expenses.some(function (e) { return e.category === 'عجز وردية' && e.amount === 15; }), 'العجز مش مسجل كمصروف «عجز وردية»');
+    checks.push('العجز 15 اتسجل مصروف «عجز وردية» مربوط بالوردية ' + s2.no);
+
+    // العجز ما بيتحسبش مرتين: مصروف الوردية نفسها ما بينزلش من متوقعها
+    eq(closed2.summary.expensesTotal, 0, 'العجز اتحسب جوه مصروفات نفس الوردية');
+    checks.push('مصروف العجز ما اتحسبش مرتين في نفس الوردية');
+
     var sessions = (await ok('GET', '/api/cash/sessions')).sessions;
     eq(sessions.length, 2, 'عدد الورديات المحفوظة');
-    checks.push('الورديات محفوظة في السجل');
-    return { title: 'الوردية والتقفيل', checks: checks };
+    checks.push('الورديات محفوظة في السجل برقمها');
+
+    // إيصال Z فيه الأرقام على 80 مم وعلى A4
+    var z80 = await (await fetch('/print/cash/' + closed.id + '?mode=thermal80')).text();
+    ['إيصال تقفيل وردية (Z)', closed.no, '120.00', '110.00', '10.00', 'زيادة', '80mm', 'الفكة المعدودة'].forEach(function (w) {
+      assert(z80.indexOf(w) >= 0, 'إيصال Z على 80 مم ناقصه «' + w + '»');
+    });
+    assert(z80.indexOf('نقدي') >= 0 && z80.indexOf('كارت / فيزا') >= 0 && z80.indexOf('محفظة إلكترونية') >= 0, 'إيصال Z مفيهوش تقسيم طرق الدفع');
+    checks.push('إيصال Z على 80 مم فيه الوردية والدفع بالطريقة والدرج والفكة والفرق');
+
+    var zA4 = await (await fetch('/print/cash/' + closed.id + '?mode=a4')).text();
+    ['@page{size:A4', 'إيصال تقفيل وردية (Z)', '120.00', 'زيادة'].forEach(function (w) {
+      assert(zA4.indexOf(w) >= 0, 'إيصال Z على A4 ناقصه «' + w + '»');
+    });
+    checks.push('نفس الإيصال بيتطبع على A4');
+
+    // معاينة X للوردية اللي لسه مفتوحة
+    var openAgain = (await ok('POST', '/api/cash/open', { openingFloat: 10 })).session;
+    var x = await (await fetch('/print/cash/' + openAgain.id + '?mode=thermal80')).text();
+    assert(x.indexOf('تقرير وردية مفتوحة (X)') >= 0, 'معاينة الوردية المفتوحة مش بتطلع X');
+    assert(x.indexOf('لسه مفتوحة') >= 0, 'معاينة X مش بتقول إن الوردية مفتوحة');
+    checks.push('معاينة (X) للوردية المفتوحة شغالة');
+
+    // شاشة التقفيل نفسها: عدّ بالفكة وفرق بيتحسب لحظيًا
+    PP.renderShell();
+    location.hash = '#/cash';
+    var closeBtn = await waitFor(function () { return document.querySelector('#closeBtn'); }, 8000, 'زرار تقفيل الوردية');
+    closeBtn.click();
+    await sleep(350);
+    var cmodal = await waitFor(function () { return document.querySelector('.modal-bg'); }, 3000, 'شاشة التقفيل');
+    eq(cmodal.querySelectorAll('.den').length, 9, 'عدد خانات الفكة في شاشة التقفيل');
+    function put(v, q) {
+      var el = cmodal.querySelector('.den[data-v="' + v + '"]');
+      el.value = String(q);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    put(10, 1);
+    put(5, 1);
+    var totalTxt = cmodal.querySelector('#cntTotal').textContent;
+    var diffTxt = cmodal.querySelector('#cntDiff').textContent;
+    assert(totalTxt.indexOf('15.00') >= 0, 'مجموع الفكة في الشاشة غلط: ' + totalTxt);
+    assert(diffTxt.indexOf('5.00') >= 0 && diffTxt.indexOf('زيادة') >= 0, 'الفرق في الشاشة غلط: ' + diffTxt);
+    checks.push('شاشة التقفيل بتعد الفكة وتحسب الفرق لحظيًا (15 معدود مقابل 10 متوقع = زيادة 5)');
+    await window.__shot('shift-close-412');
+    cmodal.querySelector('[data-close]').click();
+    await sleep(150);
+    return { title: 'الوردية والتقفيل بالفكة', checks: checks };
   };
 
   /* ---------- مرتجع المشتريات ---------- */
@@ -951,4 +1047,286 @@
   };
 
   window.__scenarios = S;
+})();
+
+/* ================= الجزء السادس: إغلاق اليوم، وقفل اليوم، والتثبيت ================= */
+(function () {
+  'use strict';
+  var PP = window.PP;
+  var S = window.__scenarios;
+
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function assert(c, m) { if (!c) throw new Error(m); }
+  function eq(a, b, what) { if (Number(a) !== Number(b)) throw new Error(what + ': متوقع ' + b + ' — طلع ' + a); }
+  function eqStr(a, b, what) { if (String(a) !== String(b)) throw new Error(what + ': متوقع "' + b + '" — طلع "' + a + '"'); }
+  async function req(method, url, body) {
+    var headers = {};
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    var csrf = (PP.state && PP.state.csrf) || window.__csrf;
+    if (csrf) headers['X-CSRF-Token'] = csrf;
+    var res = await fetch(url, { method: method, headers: headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    var ct = res.headers.get('content-type') || '';
+    var data = null;
+    if (ct.indexOf('json') >= 0) { try { data = await res.json(); } catch (e) { data = null; } }
+    else { try { data = await res.text(); } catch (e) { data = null; } }
+    return { status: res.status, ok: res.ok, data: data };
+  }
+  async function ok(method, url, body) {
+    var r = await req(method, url, body);
+    if (!r.ok) throw new Error(method + ' ' + url + ' فشل (' + r.status + '): ' + JSON.stringify(r.data));
+    return r.data;
+  }
+  async function setupShop() {
+    var r = await req('POST', '/api/setup', { shopName: 'بقالة الاختبار', shopType: 'grocery', ownerName: 'أشرف', username: 'owner', password: 'pass12345', pin: '', printMode: 'screen' });
+    if (!r.ok) throw new Error('التسطيب فشل: ' + JSON.stringify(r.data));
+    PP.state.csrf = r.data.csrf;
+    window.__csrf = r.data.csrf;
+    PP.adopt(await ok('GET', '/api/me'));
+    return r.data;
+  }
+  async function addProduct(name, price, cost, stock) {
+    var r = await ok('POST', '/api/products', { name: name, baseUnit: 'قطعة', units: [{ name: 'قطعة', factor: 1, price: price }], cost: cost, prices: { retail: price } });
+    if (stock) await ok('POST', '/api/products/' + r.product.id + '/adjust', { qty: stock, mode: 'add', note: 'رصيد افتتاحي' });
+    return r.product;
+  }
+  async function sell(lines, over) {
+    return (await ok('POST', '/api/sales', Object.assign({ lines: lines, method: 'cash' }, over || {}))).sale;
+  }
+  async function waitFor(fn, ms, what) {
+    var until = Date.now() + (ms || 6000);
+    while (Date.now() < until) {
+      var v = null;
+      try { v = fn(); } catch (e) { v = null; }
+      if (v) return v;
+      await sleep(60);
+    }
+    throw new Error('مستني ' + (what || 'العنصر') + ' وما ظهرش');
+  }
+
+  /* ---------- إغلاق اليوم ---------- */
+  S.dayClose = async function () {
+    var checks = [];
+    await setupShop();
+    var p = await addProduct('عصير', 15, 10, 50);
+
+    // فاتورة قبل فتح الوردية، وفاتورة جوه الوردية
+    await sell([{ productId: p.id, unit: 'قطعة', qty: 2, price: 15 }]);          // 30
+    var s1 = (await ok('POST', '/api/cash/open', { openingFloat: 50 })).session;
+    await sell([{ productId: p.id, unit: 'قطعة', qty: 1, price: 15 }]);          // 15
+    await sell([{ productId: p.id, unit: 'قطعة', qty: 2, price: 15 }], { method: 'card' }); // 30 كارت
+    await ok('POST', '/api/expenses', { category: 'كهربا', amount: 10 });
+
+    // إغلاق اليوم مرفوض والوردية مفتوحة، وبيسميها
+    var refused = await req('POST', '/api/day/close', {});
+    eq(refused.status, 400, 'إغلاق اليوم والوردية مفتوحة');
+    assert(String(refused.data.error).indexOf(s1.no) >= 0, 'رسالة الرفض مش بتسمي الوردية المفتوحة: ' + JSON.stringify(refused.data));
+    checks.push('إغلاق اليوم مرفوض وبيسمي الوردية المفتوحة (' + s1.no + ')');
+
+    var preview = await ok('GET', '/api/day/current');
+    eq(preview.totals.salesCount, 3, 'عدد فواتير اليوم في المعاينة');
+    eq(preview.totals.salesTotal, 75, 'إجمالي مبيعات اليوم');
+    eq(preview.totals.cashSales, 45, 'مبيعات نقدية في اليوم');
+    eq(preview.totals.cardSales, 30, 'مبيعات كارت في اليوم');
+    eq(preview.totals.expensesTotal, 10, 'مصروفات اليوم');
+    assert(preview.close === null, 'فيه إغلاق ليوم لسه ما اتقفلش');
+    checks.push('معاينة اليوم: 3 فواتير بـ 75 (45 نقدي + 30 كارت)، مصروفات 10');
+
+    // نقفل الوردية: المتوقع 50 + 15 نقدي (الفاتورة اللي قبل الفتح مش في الدرج) - 10 = 55
+    var closedShift = (await ok('POST', '/api/cash/close', { denoms: [{ value: 50, qty: 1 }, { value: 5, qty: 1 }], note: '' })).session;
+    eq(closedShift.expected, 55, 'متوقع الوردية');
+    eq(closedShift.difference, 0, 'فرق الوردية');
+    checks.push('الوردية اتقفلت مطابقة على 55 (الفاتورة اللي قبل الفتح مش في الدرج)');
+
+    var day = (await ok('POST', '/api/day/close', {})).dayClose;
+    assert(/^D\d{3,}$/.test(day.no || ''), 'رقم مستند إغلاق اليوم غلط: ' + day.no);
+    eqStr(day.status, 'closed', 'حالة إغلاق اليوم');
+    eq(day.totals.salesTotal, 75, 'إجمالي مبيعات اليوم المقفول');
+    eq(day.totals.salesCount, 3, 'عدد فواتير اليوم المقفول');
+    eq(day.totals.returnsTotal, 0, 'مرتجعات اليوم');
+    eq(day.totals.expensesTotal, 10, 'مصروفات اليوم المقفول');
+    eq(day.totals.openingCash, 50, 'رصيد بداية اليوم');
+    eq(day.totals.closingCash, 55, 'المعدود في آخر وردية');
+    eq(day.totals.shifts.length, 1, 'ورديات اليوم في المستند');
+    eq(day.totals.byMethod.card.sales, 30, 'تقسيم الكارت في مستند اليوم');
+    checks.push('مستند إغلاق اليوم ' + day.no + ': 3 فواتير بـ 75، مصروفات 10، بداية 50، إقفال 85');
+
+    // اليوم مقفول: مفيش فاتورة ولا مصروف ولا مرتجع ولا تحصيل ولا جرد
+    var sale = await req('POST', '/api/sales', { lines: [{ productId: p.id, unit: 'قطعة', qty: 1, price: 15 }], method: 'cash' });
+    eq(sale.status, 400, 'فاتورة في يوم مقفول');
+    assert(/مقفول/.test(String(sale.data.error)), 'رسالة قفل اليوم مش واضحة: ' + JSON.stringify(sale.data));
+    checks.push('فاتورة جديدة في يوم مقفول مرفوضة برسالة واضحة');
+
+    var saleId = (await ok('GET', '/api/sales')).sales[0].id;
+    var ret = await req('POST', '/api/sales/' + saleId + '/return', { lines: [{ index: 0, qty: 1 }] });
+    eq(ret.status, 400, 'مرتجع في يوم مقفول');
+    var exp = await req('POST', '/api/expenses', { category: 'نقل', amount: 5 });
+    eq(exp.status, 400, 'مصروف في يوم مقفول');
+    var cust = (await ok('POST', '/api/customers', { name: 'عميل آجل' })).customer;
+    var voided = await req('POST', '/api/sales/' + saleId + '/void', {});
+    eq(voided.status, 400, 'إلغاء فاتورة في يوم مقفول');
+    checks.push('المرتجع والمصروف وإلغاء الفاتورة كلهم مرفوضين في اليوم المقفول');
+
+    var again = await req('POST', '/api/day/close', {});
+    eq(again.status, 400, 'إغلاق اليوم مرتين');
+
+    // فتح اليوم: بسبب مكتوب فقط، وللمالك فقط
+    var noReason = await req('POST', '/api/day/' + day.id + '/reopen', { reason: '' });
+    eq(noReason.status, 400, 'فتح اليوم من غير سبب');
+    checks.push('فتح اليوم من غير سبب مرفوض');
+
+    var reopened = (await ok('POST', '/api/day/' + day.id + '/reopen', { reason: 'فاتورة اتنست من الوردية' })).dayClose;
+    eqStr(reopened.status, 'reopened', 'حالة اليوم بعد الفتح');
+    var audit = await ok('GET', '/api/audit');
+    assert(audit.audit.some(function (a) { return a.action === 'day-reopen' && String(a.detail).indexOf('فاتورة اتنست') >= 0; }), 'سبب فتح اليوم مش في سجل التدقيق');
+    checks.push('فتح اليوم بيتسجل في سجل التدقيق بالسبب');
+
+    // البيع رجع شغال، والكاشير ما يقدرش يقفل اليوم
+    var back = await sell([{ productId: p.id, unit: 'قطعة', qty: 1, price: 15 }]);
+    assert(back && back.no, 'البيع ما رجعش بعد فتح اليوم');
+    checks.push('بعد فتح اليوم البيع رجع شغال');
+    await ok('POST', '/api/users', { name: 'كاشير', username: 'cashier1', password: 'pass12345', pin: '', role: 'cashier' });
+    var cashier = (await req('POST', '/api/login', { username: 'cashier1', password: 'pass12345' })).data;
+    PP.state.csrf = cashier.csrf;
+    window.__csrf = cashier.csrf;
+    PP.adopt(await ok('GET', '/api/me'));
+    var notOwner = await req('POST', '/api/day/close', {});
+    eq(notOwner.status, 403, 'كاشير بيقفل اليوم');
+    checks.push('الكاشير ما يقدرش يقفل اليوم — للمالك فقط');
+    var admin = (await req('POST', '/api/login', { username: 'owner', password: 'pass12345' })).data;
+    PP.state.csrf = admin.csrf;
+    window.__csrf = admin.csrf;
+    PP.adopt(await ok('GET', '/api/me'));
+
+    // إعادة الإغلاق بتحدّث نفس المستند — مستند واحد لكل يوم
+    var day2 = (await ok('POST', '/api/day/close', {})).dayClose;
+    eqStr(day2.id, day.id, 'مستند اليوم بعد إعادة الإغلاق');
+    eq(day2.totals.salesCount, 4, 'فواتير اليوم بعد إعادة الإغلاق');
+    var list = await ok('GET', '/api/day/closes');
+    eq(list.dayCloses.filter(function (d) { return d.day === day.day; }).length, 1, 'عدد مستندات اليوم');
+    checks.push('إعادة الإغلاق بتحدّث نفس المستند — مستند واحد لليوم');
+
+    // تقرير Z على A4 و80 مم
+    var a4 = await (await fetch('/print/day/' + day.id + '?mode=a4')).text();
+    ['تقرير إغلاق يوم', day.day, day.no, '90.00', s1.no, 'كهربا', '@page{size:A4'].forEach(function (w) {
+      assert(a4.indexOf(w) >= 0, 'تقرير Z على A4 ناقصه «' + w + '»');
+    });
+    var t80 = await (await fetch('/print/day/' + day.id + '?mode=thermal80')).text();
+    ['تقرير إغلاق يوم', day.day, '80mm', '55.00'].forEach(function (w) {
+      assert(t80.indexOf(w) >= 0, 'تقرير Z على 80 مم ناقصه «' + w + '»');
+    });
+    checks.push('تقرير إغلاق اليوم بيتطبع على A4 و80 مم');
+
+    // الشاشة: تبويب إغلاق اليوم بيقرا الأرقام، وبانر القفل في نقطة البيع
+    PP.renderShell();
+    location.hash = '#/cash';
+    await waitFor(function () { return document.querySelector('[data-ctab="day"]'); }, 8000, 'شاشة الوردية');
+    document.querySelector('[data-ctab="day"]').click();
+    var dayBody = await waitFor(function () {
+      var el = document.querySelector('#cashBody');
+      return el && el.textContent.indexOf('ورديات اليوم') >= 0 ? el : null;
+    }, 5000, 'تبويب إغلاق اليوم');
+    var txt = dayBody.textContent;
+    assert(txt.indexOf('اليوم مقفول') >= 0, 'شاشة إغلاق اليوم مش بتقول إن اليوم مقفول');
+    assert(txt.indexOf('90.00') >= 0, 'شاشة إغلاق اليوم مش بتعرض مبيعات اليوم');
+    assert(dayBody.querySelector('[data-zday]'), 'زرار طباعة Z مش موجود في شاشة إغلاق اليوم');
+    checks.push('شاشة إغلاق اليوم بتعرض الأرقام وحالة القفل وزرار Z');
+    await window.__shot('day-close-412');
+
+    location.hash = '#/pos';
+    await waitFor(function () { return document.querySelector('#q'); }, 6000, 'شاشة البيع');
+    assert(document.querySelector('#dayLockedMsg'), 'نقطة البيع مش بتقول إن اليوم مقفول');
+    checks.push('نقطة البيع بتحذر إن اليوم مقفول');
+    return { title: 'إغلاق اليوم والقفل', checks: checks };
+  };
+
+  /* ---------- التثبيت على الموبايل ---------- */
+  S.install = async function () {
+    var checks = [];
+    await setupShop();
+    var origMatch = window.matchMedia;
+    function fakeStandalone(on) {
+      window.matchMedia = function (q) {
+        if (String(q).indexOf('display-mode: standalone') >= 0) {
+          return { matches: !!on, media: q, addEventListener: function () {}, removeEventListener: function () {}, addListener: function () {}, removeListener: function () {} };
+        }
+        return origMatch.call(window, q);
+      };
+    }
+
+    fakeStandalone(false);
+    await req('POST', '/api/logout', {});
+    PP.state.user = null;
+    PP.showLogin('تم الخروج');
+    await sleep(250);
+    var btn = document.querySelector('#installBox #installBtn');
+    assert(btn, 'زرار التثبيت مش ظاهر على شاشة الدخول');
+    eqStr(btn.textContent.trim(), 'ثبّت على الموبايل', 'نص زرار التثبيت');
+    checks.push('زرار «ثبّت على الموبايل» ظاهر على شاشة الدخول');
+
+    // متصفح من غير سؤال تثبيت: الزرار بيعرض الخطوات اليدوية
+    PP.install._setPrompt(null);
+    btn.click();
+    await sleep(400);
+    var modal = document.querySelector('.modal-bg');
+    assert(modal, 'الضغط على الزرار ما فتحش أي حاجة');
+    var mtext = modal.textContent || '';
+    assert(/إضافة إلى الشاشة الرئيسية|تثبيت التطبيق|تثبيت Pengpos/.test(mtext), 'خطوات التثبيت اليدوية مش ظاهرة: ' + mtext.slice(0, 120));
+    checks.push('من غير سؤال المتصفح: بيتعرض خطوات التثبيت اليدوية');
+    modal.querySelector('[data-close]').click();
+    await sleep(120);
+
+    // ولما المتصفح يبعت سؤال التثبيت، الزرار بيستخدمه هو مش الخطوات
+    var prompted = 0;
+    PP.install._setPrompt({ prompt: function () { prompted++; }, userChoice: Promise.resolve({ outcome: 'accepted' }) });
+    var res = await PP.install.promptInstall();
+    eq(prompted, 1, 'عدد مرات نداء سؤال التثبيت');
+    assert(res && res.ok, 'قبول التثبيت ما اترجعش نجاح');
+    assert(!PP.install.canPrompt(), 'سؤال التثبيت فضل متاح بعد الاستخدام');
+    checks.push('لما المتصفح يبعت سؤال التثبيت الزرار بيستخدمه وبيتصرف على القبول');
+
+    // جوه التطبيق المتسطب الزرار ما يظهرش
+    fakeStandalone(true);
+    PP.showLogin('تم الخروج');
+    await sleep(250);
+    assert(!document.querySelector('#installBox #installBtn'), 'زرار التثبيت ظاهر وإحنا جوه التطبيق المتسطب');
+    checks.push('الزرار مخفي لما البرنامج مفتوح كتطبيق متسطب');
+
+    // وفي الإعدادات برضه ظاهر
+    fakeStandalone(false);
+    var login = await req('POST', '/api/login', { username: 'owner', password: 'pass12345' });
+    assert(login.ok, 'الدخول فشل');
+    PP.state.csrf = login.data.csrf;
+    window.__csrf = login.data.csrf;
+    PP.adopt(await ok('GET', '/api/me'));
+    PP.renderShell();
+    PP.go('settings');
+    await waitFor(function () { return document.querySelector('[data-tab="about"]'); }, 6000, 'تاب عن البرنامج');
+    document.querySelector('[data-tab="about"]').click();
+    var inSettings = await waitFor(function () { return document.querySelector('#installBox #installBtn'); }, 4000, 'زرار التثبيت في الإعدادات');
+    assert(inSettings, 'زرار التثبيت مش في الإعدادات');
+    checks.push('الزرار موجود كمان في الإعدادات');
+
+    // المانيفست والأيقونات: أيقونة ناقصة بتمنع التثبيت من غير ما حد ياخد باله
+    var mfRes = await fetch('manifest.webmanifest');
+    eq(mfRes.status, 200, 'حالة تحميل المانيفست');
+    var mf = await mfRes.json();
+    assert(mf.display === 'standalone', 'المانيفست مش standalone: ' + mf.display);
+    assert(Array.isArray(mf.icons) && mf.icons.length >= 3, 'المانيفست فيه ' + ((mf.icons || []).length) + ' أيقونة بس');
+    for (var i = 0; i < mf.icons.length; i++) {
+      var ic = mf.icons[i];
+      var res = await fetch(ic.src);
+      eq(res.status, 200, 'أيقونة ' + ic.src + ' مش موجودة');
+      assert((res.headers.get('content-type') || '').indexOf('image/png') >= 0, 'أيقونة ' + ic.src + ' مش PNG');
+    }
+    checks.push('المانيفست standalone و' + mf.icons.length + ' أيقونات كلها بتحمّل');
+
+    // الـservice worker بيسجل والملفات اللي بيخزنها موجودة
+    var swRes = await fetch('sw.js');
+    var swTxt = await swRes.text();
+    assert(swTxt.indexOf('pengpos-') >= 0, 'ملف الـservice worker مش فيه رقم كاش');
+    assert(swTxt.indexOf('js/install.js') >= 0, 'الـservice worker مش بيخزن ملف التثبيت');
+    checks.push('الـservice worker بيخزن ملف التثبيت ورقم الكاش موجود');
+    window.matchMedia = origMatch;
+    return { title: 'التثبيت على الموبايل', checks: checks };
+  };
 })();

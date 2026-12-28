@@ -5,7 +5,7 @@ const { hashSecret, verifySecret, createSession } = require('../lib/auth');
 const { seed, ALL_PERMS, CASHIER_PERMS } = require('../lib/seed');
 const shoptypes = require('../shoptypes');
 const recovery = require('../lib/recovery');
-const { id, str, num, r2, nowISO, daysToExpiry } = require('../lib/util');
+const { id, str, num, r2, nowISO, daysToExpiry, localDay } = require('../lib/util');
 
 function publicUser(u) {
   const perms = u.role === 'owner' ? Object.assign({}, ALL_PERMS) : Object.assign({}, CASHIER_PERMS, u.perms || {});
@@ -161,6 +161,8 @@ function register(r) {
       modules: modulesOf(db),
       shopType: shoptypes.get(db.settings.shopType),
       openSession: db.cashSessions.find((s) => !s.closedAt) || null,
+      dayLocked: !!(db.dayCloses || []).find((d) => d.day === localDay() && d.status === 'closed'),
+      dayClose: (db.dayCloses || []).find((d) => d.day === localDay()) || null,
       backupAge: backupAge(db),
       expiry: expiryCounts(db),
       attachments: attachmentTotals(db),

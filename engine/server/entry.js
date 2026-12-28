@@ -21,6 +21,7 @@ require('./routes/sales').register(router);
 require('./routes/reports').register(router);
 require('./routes/admin').register(router);
 require('./routes/stocktake').register(router);
+require('./routes/dayclose').register(router);
 
 const SESSION_LS = 'pp_sess';
 
@@ -29,6 +30,7 @@ const PERM_RULES = [
   [/^\/api\/(sales|holds|cash|jobs)/, 'sales'],
   [/^\/api\/(products|categories|production)/, 'products'],
   [/^\/api\/(stocktakes|stock)/, 'stock'],
+  [/^\/api\/day/, 'sales'],
   [/^\/api\/purchases/, 'purchases'],
   [/^\/api\/suppliers/, 'suppliers'],
   [/^\/api\/customers/, 'customers'],
@@ -238,7 +240,15 @@ async function handlePrint(pathname, searchParams) {
       const sess = db.cashSessions.find((s) => s.id === cid);
       if (!sess) throw new ApiError(404, 'الوردية غير موجودة');
       if (!sess.summary) sess.summary = logic.sessionSummary(db, sess);
-      return htmlResponse(200, print.cashHTML(sess, settings));
+      return htmlResponse(200, print.cashHTML(sess, settings, { mode: searchParams.get('mode') || '' }));
+    }
+    if (pathname.startsWith('/print/day/')) {
+      const did = pathname.split('/')[3];
+      const doc = (db.dayCloses || []).find((d) => d.id === did);
+      if (!doc) throw new ApiError(404, 'إغلاق اليوم غير موجود');
+      const closing = require('./lib/closing');
+      const full = Object.assign({}, doc, { totals: doc.totals || closing.dayTotals(db, doc.day) });
+      return htmlResponse(200, print.dayHTML(full, settings, { mode: searchParams.get('mode') || '' }));
     }
     return htmlResponse(404, 'not found');
   } catch (e) {

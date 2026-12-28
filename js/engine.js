@@ -1,4 +1,4 @@
-/* Pengpos 1.3.0 — phone build engine.
+/* Pengpos 1.4.0 — phone build engine.
    Runs the desktop build's own server logic inside the browser, over IndexedDB. */
 (function () {
 'use strict';
@@ -27,6 +27,7 @@ require('./routes/sales').register(router);
 require('./routes/reports').register(router);
 require('./routes/admin').register(router);
 require('./routes/stocktake').register(router);
+require('./routes/dayclose').register(router);
 
 const SESSION_LS = 'pp_sess';
 
@@ -35,6 +36,7 @@ const PERM_RULES = [
   [/^\/api\/(sales|holds|cash|jobs)/, 'sales'],
   [/^\/api\/(products|categories|production)/, 'products'],
   [/^\/api\/(stocktakes|stock)/, 'stock'],
+  [/^\/api\/day/, 'sales'],
   [/^\/api\/purchases/, 'purchases'],
   [/^\/api\/suppliers/, 'suppliers'],
   [/^\/api\/customers/, 'customers'],
@@ -244,7 +246,15 @@ async function handlePrint(pathname, searchParams) {
       const sess = db.cashSessions.find((s) => s.id === cid);
       if (!sess) throw new ApiError(404, 'الوردية غير موجودة');
       if (!sess.summary) sess.summary = logic.sessionSummary(db, sess);
-      return htmlResponse(200, print.cashHTML(sess, settings));
+      return htmlResponse(200, print.cashHTML(sess, settings, { mode: searchParams.get('mode') || '' }));
+    }
+    if (pathname.startsWith('/print/day/')) {
+      const did = pathname.split('/')[3];
+      const doc = (db.dayCloses || []).find((d) => d.id === did);
+      if (!doc) throw new ApiError(404, 'إغلاق اليوم غير موجود');
+      const closing = require('./lib/closing');
+      const full = Object.assign({}, doc, { totals: doc.totals || closing.dayTotals(db, doc.day) });
+      return htmlResponse(200, print.dayHTML(full, settings, { mode: searchParams.get('mode') || '' }));
     }
     return htmlResponse(404, 'not found');
   } catch (e) {
@@ -411,7 +421,7 @@ class BrowserStore {
     if (!db) return db;
     // A database saved by an earlier build may be missing a collection the
     // current one expects; add the empty ones instead of failing on them.
-    for (const k of ['categories', 'products', 'customers', 'suppliers', 'sales', 'purchases', 'expenses', 'payments', 'supplierPayments', 'cashSessions', 'stockMoves', 'jobs', 'productions', 'stocktakes', 'batches', 'audit', 'users', 'purchaseReturns']) {
+    for (const k of ['categories', 'products', 'customers', 'suppliers', 'sales', 'purchases', 'expenses', 'incomes', 'payments', 'supplierPayments', 'cashSessions', 'dayCloses', 'stockMoves', 'jobs', 'productions', 'stocktakes', 'batches', 'audit', 'users', 'purchaseReturns']) {
       if (!Array.isArray(db[k])) db[k] = [];
     }
     if (!db.settings) db.settings = {};
@@ -1410,43 +1420,219 @@ function quoteHTML(job, settings) {
   </body></html>`;
 }
 
-function cashHTML(sess, settings) {
-  const s = sess.summary || {};
+const METHOD_LABEL = { cash: 'نقدي', card: 'كارت / فيزا', wallet: 'محفظة إلكترونية', credit: 'آجل' };
+
+function money2(n) {
+  return money(r2(num(n)));
+}
+
+// إيصال الوردية: X للوردية اللي لسه مفتوحة، وZ بعد التقفيل.
+// على 80/58 مم بيطلع كالمعتاد، وعلى A4 بيطلع ورقة فيها جدولين واضحين.
+function cashHTML(sess, settings, opts) {
+  const o = opts || {};
+  const mode = resolveMode(settings, o.mode);
+  const thermal = mode === 'thermal80' || mode === 'thermal58';
+  const widthMm = mode === 'thermal58' ? 58 : 80;
   const currency = settings.currency || 'ج.م';
-  const rows = [
-    ['رصيد البداية', s.openingFloat],
-    ['مبيعات نقدية', s.cashSales],
-    ['تحصيلات آجلة', s.collectionsTotal],
-    ['مرتجعات نقدية', -(s.returnsTotal || 0)],
-    ['مصروفات', -(s.expensesTotal || 0)],
-    ['مدفوعات موردين', -(s.supplierPaid || 0)],
-    ['مشتريات نقدية', -(s.purchasesPaid || 0)],
+  const s = sess.summary || {};
+  const isZ = !!sess.closedAt;
+  const title = isZ ? 'إيصال تقفيل وردية (Z)' : 'تقرير وردية مفتوحة (X)';
+  const by = (k) => (s.byMethod && s.byMethod[k]) || { sales: 0, returns: 0, count: 0 };
+  const diff = sess.difference == null ? null : r2(sess.difference);
+  const diffLabel = diff == null ? '' : Math.abs(diff) < 0.01 ? 'مطابق' : diff < 0 ? 'عجز' : 'زيادة';
+  const expenses = (s.expenses || []).map((e) => `<div class="row"><span>${esc(e.category)}${e.note ? ' — ' + esc(e.note) : ''}</span><span>${money2(e.amount)}</span></div>`).join('');
+
+  const cashRows = [
+    ['رصيد البداية', money2(s.openingFloat)],
+    ['نقدي داخل الدرج', money2(s.cashIn)],
+    ['نقدي خارج الدرج', '- ' + money2(s.cashOut)],
   ]
-    .map(([k, v]) => `<tr><td>${k}</td><td>${money(v || 0)}</td></tr>`)
+    .map(([k, v]) => `<div class="row"><span>${k}</span><span>${v}</span></div>`)
     .join('');
-  return `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><title>تقفيل ${esc(sess.id)}</title>
+
+  const methodRows = ['cash', 'card', 'wallet', 'credit']
+    .map((k) => {
+      const m = by(k);
+      if (!m.sales && !m.returns) return '';
+      return `<div class="row"><span>${METHOD_LABEL[k]}</span><span>${money2(m.sales)}${m.returns ? ' — مرتجع ' + money2(m.returns) : ''}</span></div>`;
+    })
+    .join('');
+
+  const denoms = (sess.denoms || [])
+    .map((d) => `<div class="row"><span>${qty(d.value)} × ${d.qty}</span><span>${money2(d.amount)}</span></div>`)
+    .join('');
+
+  const body = `
+    <div class="center big">${esc(settings.shopName)}</div>
+    ${settings.phone ? `<div class="center muted">ت: ${esc(settings.phone)}</div>` : ''}
+    <div class="center">${title}</div>
+    <hr>
+    <div class="row"><span>الوردية</span><span>${esc(sess.no || '')}</span></div>
+    <div class="row"><span>الكاشير</span><span>${esc(sess.openedByName || '')}</span></div>
+    <div class="row"><span>من</span><span>${fmtDate(sess.openedAt)}</span></div>
+    <div class="row"><span>إلى</span><span>${sess.closedAt ? fmtDate(sess.closedAt) : 'لسه مفتوحة'}</span></div>
+    <hr>
+    <div class="row"><span>عدد الفواتير</span><span>${num(s.salesCount)}</span></div>
+    <div class="row"><span>إجمالي المبيعات</span><span>${money2(s.salesTotal)} ${esc(currency)}</span></div>
+    <div class="row"><span>خصومات</span><span>${money2(s.discountsTotal)}</span></div>
+    <div class="row"><span>مرتجعات (${num(s.returnsCount)})</span><span>- ${money2(s.returnsTotal)}</span></div>
+    <hr>
+    <div class="muted">حسب طريقة الدفع</div>
+    ${methodRows || '<div class="row"><span>مفيش مبيعات</span><span>0.00</span></div>'}
+    ${by('credit').sales ? `<div class="row muted"><span>مدفوع من الآجل</span><span>${money2(s.creditPaid)}</span></div>` : ''}
+    <hr>
+    <div class="muted">حركة الدرج</div>
+    ${cashRows}
+    ${expenses ? `<div class="muted">مصروفات من الدرج</div>${expenses}` : ''}
+    <div class="row"><span>تحصيلات من العملاء</span><span>${money2(s.collectionsTotal)}</span></div>
+    <hr>
+    <div class="row big"><span>المتوقع</span><span>${money2(sess.expected != null ? sess.expected : s.expected)} ${esc(currency)}</span></div>
+    ${isZ ? `<div class="row big"><span>المعدود</span><span>${money2(sess.counted)}</span></div>
+    <div class="row big"><span>الفرق${diffLabel ? ' (' + diffLabel + ')' : ''}</span><span>${diff > 0 ? '+' : ''}${money2(diff)}</span></div>` : ''}
+    ${isZ && denoms ? `<hr><div class="muted">الفكة المعدودة</div>${denoms}` : ''}
+    ${sess.reason ? `<div class="muted">السبب: ${esc(sess.reason)}</div>` : ''}
+    ${isZ && sess.variance ? `<div class="muted">اتسجل ${sess.variance.kind === 'shortage' ? 'مصروف عجز' : 'إيراد زيادة'} ${esc(sess.variance.no || '')}</div>` : ''}
+    ${!isZ ? `<div class="muted">دي معاينة قبل التقفيل — الأرقام بتتغير لحد ما تقفل الوردية.</div>` : ''}
+    <hr>
+    <div class="row" style="margin-top:14px"><span>توقيع الكاشير</span><span>توقيع المسؤول</span></div>
+    <div class="row muted" style="margin-top:18px"><span>____________</span><span>____________</span></div>`;
+
+  if (thermal) {
+    return `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><title>${title} ${esc(sess.no || '')}</title>
   <style>${baseCss(settings)}
-  @page{size:${settings.printMode === 'a4' ? 'A4' : (settings.receiptWidth === 58 ? '58mm' : '80mm')} auto;margin:${settings.printMode === 'a4' ? '14mm' : '3mm'}}
-  body{width:${settings.printMode === 'a4' ? '100%' : (settings.receiptWidth === 58 ? '58mm' : '80mm')};font-size:12px}
+  @page{size:${widthMm}mm auto;margin:3mm}
+  body{width:${widthMm}mm;font-size:12px}
   .sheet{padding:2mm}
-  table{width:100%}td{padding:3px 0;border-bottom:1px dotted #bbb}
+  hr{border:0;border-top:1px dashed #333;margin:5px 0}
+  .row{display:flex;justify-content:space-between;gap:6px;padding:1px 0}
+  .big{font-size:1.12em;font-weight:700}
+  .muted{color:#444;font-size:.92em;margin-top:3px}
   </style></head><body>
   <div class="toolbar"><button onclick="window.print()">طباعة</button><button onclick="window.close()">إغلاق</button></div>
-  <div class="sheet">
+  <div class="sheet">${body}</div></body></html>`;
+  }
+
+  return `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><title>${title} ${esc(sess.no || '')}</title>
+  <style>${baseCss(settings)}
+  @page{size:A4;margin:14mm}
+  body{font-size:13px;background:#f3f4f6}
+  .sheet{width:180mm;background:#fff;padding:10mm;border-radius:6px}
+  hr{border:0;border-top:1px solid #d0d7de;margin:10px 0}
+  .row{display:flex;justify-content:space-between;gap:10px;padding:3px 0}
+  .big{font-size:1.15em;font-weight:700}
+  .muted{color:#555;margin-top:6px}
+  @media print{body{background:#fff}.sheet{width:auto;padding:0;border-radius:0}}
+  </style></head><body>
+  <div class="toolbar"><button onclick="window.print()">طباعة / حفظ PDF</button><button onclick="window.close()">إغلاق</button></div>
+  <div class="sheet">${body}</div></body></html>`;
+}
+
+// تقرير إغلاق اليوم (Z) — ورقة A4 أو 80 مم.
+function dayHTML(doc, settings, opts) {
+  const o = opts || {};
+  const mode = resolveMode(settings, o.mode);
+  const thermal = mode === 'thermal80' || mode === 'thermal58';
+  const widthMm = mode === 'thermal58' ? 58 : 80;
+  const currency = settings.currency || 'ج.م';
+  const t = doc.totals || {};
+  const by = (k) => (t.byMethod && t.byMethod[k]) || { sales: 0, returns: 0, count: 0 };
+  const shiftRows = (t.shifts || [])
+    .map(
+      (s) => `<tr><td>${esc(s.no || '')}</td><td>${esc(s.cashier || '')}</td><td>${fmtDate(s.openedAt)}</td><td>${s.closedAt ? fmtDate(s.closedAt) : 'مفتوحة'}</td>
+      <td class="n">${money2(s.openingFloat)}</td><td class="n">${money2(s.expected)}</td><td class="n">${s.counted == null ? '—' : money2(s.counted)}</td>
+      <td class="n">${s.difference == null ? '—' : money2(s.difference)}</td></tr>`
+    )
+    .join('');
+  const methodRows = ['cash', 'card', 'wallet', 'credit']
+    .map((k) => `<tr><td>${METHOD_LABEL[k]}</td><td class="n">${money2(by(k).sales)}</td><td class="n">${money2(by(k).returns)}</td><td class="n">${by(k).count}</td></tr>`)
+    .join('');
+  const expenseRows = (t.expenses || []).map((e) => `<tr><td>${esc(e.category)}</td><td>${esc(e.note || '')}</td><td class="n">${money2(e.amount)}</td></tr>`).join('');
+
+  const lines = [
+    ['عدد الفواتير', num(t.salesCount)],
+    ['إجمالي المبيعات', money2(t.salesTotal) + ' ' + currency],
+    ['خصومات', money2(t.discountsTotal)],
+    ['مرتجعات (' + num(t.returnsCount) + ')', '- ' + money2(t.returnsTotal)],
+    ['صافي المبيعات', money2(t.netSales)],
+    ['تحصيلات من العملاء', money2(t.collectionsTotal)],
+    ['مصروفات', '- ' + money2(t.expensesTotal)],
+    ['مدفوعات موردين', '- ' + money2(t.supplierPaid)],
+    ['مشتريات نقدية', '- ' + money2(t.purchasesPaid)],
+    ['عجز ورديات', '- ' + money2(t.varianceShortage)],
+    ['زيادة ورديات', money2(t.varianceOverage)],
+    ['رصيد بداية اليوم', money2(t.openingCash)],
+    ['الكاش داخل', money2(t.cashIn)],
+    ['الكاش خارج', '- ' + money2(t.cashOut)],
+    ['المعدود في آخر وردية', t.closingCash == null ? '—' : money2(t.closingCash)],
+  ]
+    .map(([k, v]) => `<div class="row"><span>${k}</span><span>${v}</span></div>`)
+    .join('');
+
+  const head = `
     <div class="center big">${esc(settings.shopName)}</div>
-    <div class="center">تقفيل وردية</div>
+    ${settings.phone ? `<div class="center muted">ت: ${esc(settings.phone)}</div>` : ''}
+    <div class="center">تقرير إغلاق يوم — Z</div>
     <hr>
-    <div>فتح: ${fmtDate(sess.openedAt)} - ${esc(sess.openedByName || '')}</div>
-    <div>قفل: ${fmtDate(sess.closedAt)} - ${esc(sess.closedByName || '')}</div>
+    <div class="row"><span>اليوم</span><span>${esc(doc.day)}</span></div>
+    <div class="row"><span>رقم المستند</span><span>${esc(doc.no || '')}</span></div>
+    <div class="row"><span>اتقفل</span><span>${fmtDate(doc.closedAt)}</span></div>
+    <div class="row"><span>بواسطة</span><span>${esc(doc.closedByName || '')}</span></div>
+    <hr>`;
+
+  const tail = `
     <hr>
-    <table>${rows}</table>
-    <hr>
-    <div class="row big"><span>المتوقع</span><span>${money(sess.expected)} ${esc(currency)}</span></div>
-    <div class="row"><span>الموجود</span><span>${money(sess.counted)}</span></div>
-    <div class="row"><span>الفرق</span><span>${money(sess.difference)}</span></div>
-    ${sess.note ? `<div class="muted">${esc(sess.note)}</div>` : ''}
-  </div>
-  </body></html>`;
+    <div class="row" style="margin-top:14px"><span>توقيع المسؤول</span><span>توقيع المالك</span></div>
+    <div class="row muted" style="margin-top:18px"><span>____________</span><span>____________</span></div>`;
+
+  if (thermal) {
+    const shiftLines = (t.shifts || [])
+      .map((s) => `<div class="row"><span>${esc(s.no || '')} ${esc(s.cashier || '')}</span><span>${money2(s.counted == null ? s.expected : s.counted)}</span></div>`)
+      .join('');
+    return `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><title>إغلاق ${esc(doc.day)}</title>
+  <style>${baseCss(settings)}
+  @page{size:${widthMm}mm auto;margin:3mm}
+  body{width:${widthMm}mm;font-size:12px}
+  .sheet{padding:2mm}
+  hr{border:0;border-top:1px dashed #333;margin:5px 0}
+  .row{display:flex;justify-content:space-between;gap:6px;padding:1px 0}
+  .big{font-size:1.12em;font-weight:700}
+  .muted{color:#444;font-size:.92em;margin-top:3px}
+  </style></head><body>
+  <div class="toolbar"><button onclick="window.print()">طباعة</button><button onclick="window.close()">إغلاق</button></div>
+  <div class="sheet">${head}
+    <div class="muted">الورديات</div>${shiftLines || '<div>مفيش ورديات</div>'}
+    <hr>${lines}${tail}</div></body></html>`;
+  }
+
+  return `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><title>إغلاق ${esc(doc.day)}</title>
+  <style>${baseCss(settings)}
+  @page{size:A4;margin:12mm}
+  body{font-size:12.5px;background:#f3f4f6}
+  .sheet{width:186mm;background:#fff;padding:9mm;border-radius:6px}
+  h2{font-size:14px;margin:16px 0 6px;border-bottom:2px solid #1f6feb;padding-bottom:4px}
+  table.data{width:100%;border-collapse:collapse}
+  table.data th,table.data td{border:1px solid #d0d7de;padding:4px 6px;text-align:right}
+  table.data th{background:#eef2f7}
+  td.n{text-align:left;white-space:nowrap}
+  hr{border:0;border-top:1px solid #d0d7de;margin:8px 0}
+  .row{display:flex;justify-content:space-between;gap:10px;padding:2px 0}
+  .big{font-size:1.15em;font-weight:700}
+  .muted{color:#555;margin-top:4px}
+  @media print{body{background:#fff}.sheet{width:auto;padding:0;border-radius:0}}
+  </style></head><body>
+  <div class="toolbar"><button onclick="window.print()">طباعة / حفظ PDF</button><button onclick="window.close()">إغلاق</button></div>
+  <div class="sheet">${head}
+    <h2>الورديات</h2>
+    <table class="data"><thead><tr><th>الوردية</th><th>الكاشير</th><th>من</th><th>إلى</th><th>بداية</th><th>متوقع</th><th>معدود</th><th>الفرق</th></tr></thead>
+    <tbody>${shiftRows || '<tr><td colspan="8">مفيش ورديات في اليوم ده</td></tr>'}</tbody></table>
+    <h2>حسب طريقة الدفع</h2>
+    <table class="data"><thead><tr><th>الطريقة</th><th>مبيعات</th><th>مرتجعات</th><th>عدد الفواتير</th></tr></thead><tbody>${methodRows}</tbody></table>
+    <h2>ملخص اليوم</h2>
+    ${lines}
+    <h2>المصروفات</h2>
+    <table class="data"><thead><tr><th>البند</th><th>ملاحظة</th><th>المبلغ</th></tr></thead><tbody>${expenseRows || '<tr><td colspan="3">مفيش مصروفات</td></tr>'}</tbody></table>
+    ${(doc.reopenings || []).length ? `<h2>إعادة فتح</h2>${doc.reopenings.map((x) => `<div class="row"><span>${fmtDate(x.at)} — ${esc(x.name || '')}</span><span>${esc(x.reason || '')}</span></div>`).join('')}` : ''}
+    ${tail}</div></body></html>`;
 }
 
 function stocktakeHTML(st, settings) {
@@ -1569,7 +1755,7 @@ function statementHTML(st, settings) {
   </body></html>`;
 }
 
-module.exports = { receiptHTML, reportHTML, quoteHTML, cashHTML, stocktakeHTML, statementHTML, resolveMode };
+module.exports = { receiptHTML, reportHTML, quoteHTML, cashHTML, dayHTML, stocktakeHTML, statementHTML, resolveMode };
 
 },
 "server/lib/logic.js": function(module, exports, require){
@@ -1578,6 +1764,7 @@ module.exports = { receiptHTML, reportHTML, quoteHTML, cashHTML, stocktakeHTML, 
 const { ApiError } = require('./router');
 const { r2, num, id, nowISO, daysToExpiry, localDay } = require('./util');
 const shoptypes = require('../shoptypes');
+const closing = require('./closing');
 
 function modulesOf(db) {
   const t = shoptypes.get(db.settings.shopType);
@@ -1624,7 +1811,7 @@ function listOf(db, listId) {
 }
 
 function currentSession(db) {
-  return db.cashSessions.find((s) => !s.closedAt) || null;
+  return closing.currentSession(db);
 }
 
 
@@ -1909,12 +2096,13 @@ function applySaleStock(db, sale, dir, user) {
 }
 
 function createSale(db, user, payload) {
+  closing.assertDayOpen(db);
   const list = listOf(db, payload.priceList || payload.tier || 'retail');
   const tier = list.id;
   const lines = normalizeLines(db, payload.lines, tier, user);
   const { subtotal, discount, tax, total } = saleTotals(db, lines, payload.discountType, payload.discountValue, payload.taxEnabled);
 
-  let method = payload.method === 'credit' ? 'credit' : 'cash';
+  let method = closing.normMethod(payload.method);
   let customer = null;
   if (payload.customerId) {
     customer = byId(db.customers, payload.customerId);
@@ -1939,8 +2127,8 @@ function createSale(db, user, payload) {
   }
 
   let paid = payload.paid != null && payload.paid !== '' ? r2(num(payload.paid)) : total;
-  if (method === 'cash') paid = Math.max(paid, 0);
-  if (method === 'credit') paid = Math.min(paid, total);
+  if (method === 'credit') paid = Math.min(Math.max(paid, 0), total);
+  else paid = total;
   const due = method === 'credit' ? r2(total - paid) : 0;
 
   const sess = currentSession(db);
@@ -1964,7 +2152,7 @@ function createSale(db, user, payload) {
     discountValue: num(payload.discountValue),
     tax,
     total,
-    paid: method === 'credit' ? paid : total,
+    paid,
     due,
     method,
     note: String(payload.note || '').slice(0, 300),
@@ -1980,6 +2168,7 @@ function createSale(db, user, payload) {
 }
 
 function holdSale(db, user, payload) {
+  closing.assertDayOpen(db);
   const list = listOf(db, payload.priceList || payload.tier || 'retail');
   const lines = normalizeLines(db, payload.lines, list.id, user);
   const { subtotal, discount, tax, total } = saleTotals(db, lines, payload.discountType, payload.discountValue, payload.taxEnabled);
@@ -2017,14 +2206,15 @@ function holdSale(db, user, payload) {
 }
 
 function completeHeld(db, user, saleId, payload) {
+  closing.assertDayOpen(db);
   const sale = byId(db.sales, saleId);
   if (!sale || sale.status !== 'held') throw new ApiError(404, 'الفاتورة المعلّقة غير موجودة');
   const lines = normalizeLines(db, payload.lines || sale.lines.map((l) => ({ productId: l.productId, unit: l.unit, qty: l.qty, price: l.price, discount: l.discount })), sale.priceList || sale.tier, user);
   const { subtotal, discount, tax, total } = saleTotals(db, lines, payload.discountType, payload.discountValue, payload.taxEnabled);
-  const method = payload.method === 'credit' ? 'credit' : 'cash';
+  const method = closing.normMethod(payload.method);
   let customer = payload.customerId ? byId(db.customers, payload.customerId) : sale.customerId ? byId(db.customers, sale.customerId) : null;
   if (method === 'credit' && !customer) throw new ApiError(400, 'لازم تختار عميل للبيع بالأجل');
-  const paid = method === 'credit' ? r2(num(payload.paid, total)) : total;
+  const paid = method === 'credit' ? r2(Math.min(num(payload.paid, total), total)) : total;
   const due = method === 'credit' ? r2(total - paid) : 0;
 
   sale.lines = lines;
@@ -2033,7 +2223,7 @@ function completeHeld(db, user, saleId, payload) {
   sale.tax = tax;
   sale.total = total;
   sale.method = method;
-  sale.paid = method === 'credit' ? paid : total;
+  sale.paid = paid;
   sale.due = due;
   sale.status = 'completed';
   sale.at = nowISO();
@@ -2068,6 +2258,7 @@ function remainingQty(db, sale, index) {
 }
 
 function returnSale(db, user, saleId, payload) {
+  closing.assertDayOpen(db);
   const orig = byId(db.sales, saleId);
   if (!orig || orig.status !== 'completed' || orig.type !== 'sale') throw new ApiError(404, 'الفاتورة غير موجودة');
   const wanted = Array.isArray(payload.lines) && payload.lines.length
@@ -2137,7 +2328,7 @@ function returnSale(db, user, saleId, payload) {
     total,
     paid: total,
     due: 0,
-    method: orig.method === 'credit' ? 'credit' : 'cash',
+    method: closing.normMethod(orig.method),
     note: String(payload.note || 'استرجاع').slice(0, 300),
     sessionId: currentSession(db) ? currentSession(db).id : null,
     returnOf: orig.id,
@@ -2167,6 +2358,7 @@ function returnSale(db, user, saleId, payload) {
 function voidSale(db, user, saleId) {
   const sale = byId(db.sales, saleId);
   if (!sale) throw new ApiError(404, 'الفاتورة غير موجودة');
+  closing.assertDayOpen(db, sale.at);
   if (sale.status === 'voided') throw new ApiError(400, 'الفاتورة ملغية بالفعل');
   if (sale.status === 'held') {
     sale.status = 'voided';
@@ -2187,6 +2379,7 @@ function voidSale(db, user, saleId) {
 // ---------- purchases ----------
 
 function createPurchase(db, user, payload) {
+  closing.assertDayOpen(db);
   const supplier = payload.supplierId ? byId(db.suppliers, payload.supplierId) : null;
   if (!Array.isArray(payload.lines) || !payload.lines.length) throw new ApiError(400, 'أمر الشراء فاضي');
   const lines = payload.lines.map((raw) => {
@@ -2269,6 +2462,7 @@ function remainingPurchaseQty(db, purchase, index) {
 // مرتجع مشتريات: البضاعة تخرج من المخزون، ومتوسط التكلفة يرجع زي ما كان،
 // ورصيد المورد يقل بقيمة المرتجع.
 function returnPurchase(db, user, purchaseId, payload) {
+  closing.assertDayOpen(db);
   const orig = byId(db.purchases, purchaseId);
   if (!orig) throw new ApiError(404, 'أمر الشراء غير موجود');
   if (!Array.isArray(orig.lines) || !orig.lines.length) throw new ApiError(400, 'أمر الشراء فاضي');
@@ -2358,6 +2552,7 @@ function returnPurchase(db, user, purchaseId, payload) {
 // ---------- production ----------
 
 function produce(db, user, payload) {
+  closing.assertDayOpen(db);
   const out = productOr404(db, payload.productId);
   const qtyOut = num(payload.qty);
   if (qtyOut <= 0) throw new ApiError(400, 'الكمية لازم تكون أكبر من صفر');
@@ -2416,6 +2611,7 @@ function produce(db, user, payload) {
 // ---------- money ----------
 
 function collectFromCustomer(db, user, customerId, payload) {
+  closing.assertDayOpen(db);
   const c = byId(db.customers, customerId);
   if (!c) throw new ApiError(404, 'العميل غير موجود');
   const amount = r2(num(payload.amount));
@@ -2440,6 +2636,7 @@ function collectFromCustomer(db, user, customerId, payload) {
 }
 
 function paySupplier(db, user, supplierId, payload) {
+  closing.assertDayOpen(db);
   const s = byId(db.suppliers, supplierId);
   if (!s) throw new ApiError(404, 'المورد غير موجود');
   const amount = r2(num(payload.amount));
@@ -2463,6 +2660,7 @@ function paySupplier(db, user, supplierId, payload) {
 }
 
 function addExpense(db, user, payload) {
+  closing.assertDayOpen(db);
   const amount = r2(num(payload.amount));
   if (amount <= 0) throw new ApiError(400, 'المبلغ لازم يكون أكبر من صفر');
   const ex = {
@@ -2481,88 +2679,40 @@ function addExpense(db, user, payload) {
   return ex;
 }
 
-function sessionSummary(db, sess) {
-  const from = new Date(sess.openedAt).getTime();
-  const to = sess.closedAt ? new Date(sess.closedAt).getTime() : Date.now();
-  const inWin = (d) => {
-    const t = new Date(d).getTime();
-    return t >= from && t <= to;
+// الوردية وإغلاق اليوم انتقلوا لـ closing.js — هنا بس الاختصارات عشان باقي
+// الكود القديم يفضل شغال زي ما هو.
+function addIncome(db, user, payload) {
+  closing.assertDayOpen(db);
+  const amount = r2(num(payload.amount));
+  if (amount <= 0) throw new ApiError(400, 'المبلغ لازم يكون أكبر من صفر');
+  const inc = {
+    id: id('i'),
+    no: db.noSeq('income', 'I'),
+    at: payload.at ? new Date(payload.at).toISOString() : nowISO(),
+    userId: user.id,
+    userName: user.name,
+    category: String(payload.category || 'إيرادات أخرى').slice(0, 80),
+    amount,
+    note: String(payload.note || '').slice(0, 300),
+    sessionId: currentSession(db) ? currentSession(db).id : null,
+    refType: '',
+    refId: null,
   };
-  const sales = db.sales.filter((s) => s.status === 'completed' && inWin(s.at));
-  const cashSales = sales.filter((s) => s.type === 'sale' && s.method === 'cash');
-  const creditSales = sales.filter((s) => s.type === 'sale' && s.method === 'credit');
-  const returns = sales.filter((s) => s.type === 'return');
-  const expenses = db.expenses.filter((e) => inWin(e.at));
-  const collections = db.payments.filter((p) => inWin(p.at));
-  const supplierPays = db.supplierPayments.filter((p) => inWin(p.at));
-  const purchases = db.purchases.filter((p) => inWin(p.at));
+  db.incomes.unshift(inc);
+  db.logAudit(user, 'income', `${inc.category} - ${amount}`);
+  return inc;
+}
 
-  const sum = (arr, f) => r2(arr.reduce((s, x) => s + num(f(x)), 0));
-  // Cash actually received: full cash invoices + the paid part of credit invoices + collections.
-  const cashIn =
-    sum(cashSales, (s) => s.total) + sum(creditSales, (s) => s.paid) + sum(collections, (p) => p.amount) + num(sess.openingFloat);
-  const cashOut =
-    sum(returns.filter((r) => r.method === 'cash'), (r) => r.total) +
-    sum(expenses, (e) => e.amount) +
-    sum(supplierPays, (p) => p.amount) +
-    sum(purchases, (p) => p.paid);
-  const expected = r2(cashIn - cashOut);
-  return {
-    salesCount: sales.filter((s) => s.type === 'sale').length,
-    salesTotal: sum(sales.filter((s) => s.type === 'sale'), (s) => s.total),
-    cashSales: sum(cashSales, (s) => s.total),
-    creditSales: sum(creditSales, (s) => s.total),
-    creditDue: sum(creditSales, (s) => s.due),
-    creditPaid: sum(creditSales, (s) => s.paid),
-    returnsTotal: sum(returns, (r) => r.total),
-    expensesTotal: sum(expenses, (e) => e.amount),
-    collectionsTotal: sum(collections, (p) => p.amount),
-    supplierPaid: sum(supplierPays, (p) => p.amount),
-    purchasesTotal: sum(purchases, (p) => p.total),
-    purchasesPaid: sum(purchases, (p) => p.paid),
-    cashIn: r2(cashIn),
-    cashOut: r2(cashOut),
-    expected,
-    openingFloat: r2(sess.openingFloat),
-  };
+function sessionSummary(db, sess) {
+  return closing.sessionSummary(db, sess);
 }
 
 function openSession(db, user, payload) {
-  const open = currentSession(db);
-  if (open) throw new ApiError(400, 'فيه وردية مفتوحة بالفعل. اقفلها الأول.');
-  const sess = {
-    id: id('cs'),
-    openedAt: nowISO(),
-    openedBy: user.id,
-    openedByName: user.name,
-    openingFloat: r2(num(payload.openingFloat)),
-    closedAt: null,
-    closedBy: null,
-    closedByName: '',
-    counted: null,
-    expected: null,
-    difference: null,
-    note: '',
-  };
-  db.cashSessions.unshift(sess);
-  db.logAudit(user, 'cash-open', String(sess.openingFloat));
-  return sess;
+  return closing.openSession(db, user, payload);
 }
 
 function closeSession(db, user, payload) {
-  const sess = currentSession(db);
-  if (!sess) throw new ApiError(400, 'مفيش وردية مفتوحة');
-  sess.closedAt = nowISO();
-  sess.closedBy = user.id;
-  sess.closedByName = user.name;
-  const s = sessionSummary(db, sess);
-  sess.expected = s.expected;
-  sess.counted = r2(num(payload.counted));
-  sess.difference = r2(sess.counted - s.expected);
-  sess.note = String(payload.note || '').slice(0, 300);
-  sess.summary = s;
-  db.logAudit(user, 'cash-close', `متوقع ${sess.expected} - موجود ${sess.counted}`);
-  return sess;
+  return closing.closeSession(db, user, payload);
 }
 
 module.exports = {
@@ -2599,9 +2749,11 @@ module.exports = {
   collectFromCustomer,
   paySupplier,
   addExpense,
+  addIncome,
   openSession,
   closeSession,
   sessionSummary,
+  assertDayOpen: closing.assertDayOpen,
   saleTotals,
   normalizeLines,
 };
@@ -2701,6 +2853,488 @@ function get(key) {
 module.exports = { TYPES, MODULE_LABELS, list, get };
 
 },
+"server/lib/closing.js": function(module, exports, require){
+'use strict';
+// الورديات وإغلاق اليوم — كل اللي بيخص درج الكاشير وقفل اليوم نفسه.
+//
+// قاعدة الدرج: المتوقع = رصيد البداية + الكاش الداخل - الكاش الخارج. الكارت
+// والمحفظة ما بيدخلوش الدرج، فمش بيتحسبوا في المتوقع، وبيظهروا في الإيصال
+// كأرقام لوحدها عشان ما يبقاش فيه فرق وهمي.
+
+const { ApiError } = require('./router');
+const { r2, num, id, nowISO, localDay, dayStart, dayEnd } = require('./util');
+
+// الفكة المصرية: أوراق ومعدن، والقروش.
+const DENOMS = [200, 100, 50, 20, 10, 5, 1, 0.5, 0.25];
+const PAY_METHODS = [
+  { key: 'cash', label: 'نقدي', drawer: true },
+  { key: 'card', label: 'كارت / فيزا', drawer: false },
+  { key: 'wallet', label: 'محفظة إلكترونية', drawer: false },
+  { key: 'credit', label: 'آجل (على الحساب)', drawer: false },
+];
+const METHOD_KEYS = PAY_METHODS.map((m) => m.key);
+
+function methodLabel(k) {
+  const m = PAY_METHODS.find((x) => x.key === k);
+  return m ? m.label : String(k || '');
+}
+
+function normMethod(v) {
+  return METHOD_KEYS.indexOf(v) >= 0 ? v : 'cash';
+}
+
+function currentSession(db) {
+  return (db.cashSessions || []).find((s) => !s.closedAt) || null;
+}
+
+function sessionById(db, sid) {
+  return (db.cashSessions || []).find((s) => s.id === sid) || null;
+}
+
+// ---------- قفل اليوم ----------
+
+function dayCloseFor(db, day) {
+  const k = day || localDay();
+  return (db.dayCloses || []).find((d) => d.day === k) || null;
+}
+
+function isDayLocked(db, when) {
+  const d = dayCloseFor(db, localDay(when ? new Date(when) : new Date()));
+  return !!(d && d.status === 'closed');
+}
+
+// بيتنادى قبل أي مستند جديد أو تعديل: لو اليوم مقفول مايتعملش أي حاجة فيه.
+function assertDayOpen(db, when) {
+  const k = localDay(when ? new Date(when) : new Date());
+  const d = dayCloseFor(db, k);
+  if (d && d.status === 'closed') {
+    throw new ApiError(400, `يوم ${k} مقفول — مفيش فواتير أو مصروفات أو تعديلات تتسجل فيه. المالك يفتحه من «إغلاق اليوم» لو لازم.`);
+  }
+}
+
+// ---------- ملخص الوردية ----------
+
+function inWindow(sess, at) {
+  const t = new Date(at).getTime();
+  const from = new Date(sess.openedAt).getTime();
+  const to = sess.closedAt ? new Date(sess.closedAt).getTime() : Date.now();
+  return t >= from && t <= to;
+}
+
+// مستند بيخص الوردية لو اتعمل وهو مفتوح. لو عليه وردية تانية مايتحسبش.
+function ownedBy(sess, doc) {
+  return !doc.sessionId || doc.sessionId === sess.id;
+}
+
+function isVarianceDoc(doc) {
+  return doc && doc.refType === 'shift-variance';
+}
+
+function sessionSummary(db, sess) {
+  // الورديات الجديدة بتربط المستند بنفسها (sessionId) — أدق من الوقت، وما
+  // بتخليش فاتورة اتعملت في نفس اللحظة قبل فتح الوردية تتحسب عليها.
+  // الورديات القديمة اللي اتفتحت قبل التحديث لسه بتتحسب بالوقت.
+  const mine = sess.v === 2 ? (d) => d.sessionId === sess.id : (d) => inWindow(sess, d.at) && ownedBy(sess, d);
+
+  const completed = (db.sales || []).filter((s) => s.status === 'completed' && mine(s));
+  const sales = completed.filter((s) => s.type === 'sale');
+  const returns = completed.filter((s) => s.type === 'return');
+  const expenses = (db.expenses || []).filter((e) => mine(e) && !isVarianceDoc(e));
+  const incomes = (db.incomes || []).filter((e) => mine(e) && !isVarianceDoc(e));
+  const collections = (db.payments || []).filter((p) => mine(p));
+  const supplierPays = (db.supplierPayments || []).filter((p) => mine(p));
+  const purchases = (db.purchases || []).filter((p) => mine(p));
+
+  const sum = (arr, f) => r2(arr.reduce((s, x) => s + num(f(x)), 0));
+  const byMethod = {};
+  for (const k of METHOD_KEYS) byMethod[k] = { sales: 0, returns: 0, count: 0 };
+  for (const s of sales) {
+    const m = normMethod(s.method);
+    byMethod[m].sales = r2(byMethod[m].sales + num(s.total));
+    byMethod[m].count += 1;
+  }
+  for (const r of returns) {
+    const m = normMethod(r.method);
+    byMethod[m].returns = r2(byMethod[m].returns + num(r.total));
+  }
+
+  // الكاش اللي دخل الدرج فعلًا: النقدي + المدفوع من الآجل + التحصيلات.
+  const cashIn = r2(
+    byMethod.cash.sales + sum(sales.filter((s) => normMethod(s.method) === 'credit'), (s) => s.paid) + sum(collections, (p) => p.amount) + sum(incomes, (i) => i.amount)
+  );
+  const cashOut = r2(
+    byMethod.cash.returns + sum(expenses, (e) => e.amount) + sum(supplierPays, (p) => p.amount) + sum(purchases, (p) => p.paid)
+  );
+  const openingFloat = r2(sess.openingFloat);
+  const expected = r2(openingFloat + cashIn - cashOut);
+
+  return {
+    openingFloat,
+    salesCount: sales.length,
+    salesTotal: sum(sales, (s) => s.total),
+    subtotal: sum(sales, (s) => s.subtotal),
+    discountsTotal: sum(sales, (s) => s.discount),
+    taxTotal: sum(sales, (s) => s.tax),
+    cashSales: byMethod.cash.sales,
+    cardSales: byMethod.card.sales,
+    walletSales: byMethod.wallet.sales,
+    creditSales: byMethod.credit.sales,
+    creditPaid: sum(sales.filter((s) => normMethod(s.method) === 'credit'), (s) => s.paid),
+    creditDue: sum(sales.filter((s) => normMethod(s.method) === 'credit'), (s) => s.due),
+    returnsCount: returns.length,
+    returnsTotal: sum(returns, (r) => r.total),
+    returnsCash: byMethod.cash.returns,
+    returnsCard: byMethod.card.returns,
+    returnsWallet: byMethod.wallet.returns,
+    returnsCredit: byMethod.credit.returns,
+    byMethod,
+    expensesTotal: sum(expenses, (e) => e.amount),
+    expensesCount: expenses.length,
+    expenses: expenses.map((e) => ({ id: e.id, category: e.category, amount: r2(e.amount), note: e.note || '' })),
+    incomesTotal: sum(incomes, (i) => i.amount),
+    incomes: incomes.map((i) => ({ id: i.id, category: i.category, amount: r2(i.amount), note: i.note || '' })),
+    collectionsTotal: sum(collections, (p) => p.amount),
+    supplierPaid: sum(supplierPays, (p) => p.amount),
+    purchasesTotal: sum(purchases, (p) => p.total),
+    purchasesPaid: sum(purchases, (p) => p.paid),
+    cashIn,
+    cashOut,
+    expected,
+  };
+}
+
+// ---------- فتح وقفل الوردية ----------
+
+function openSession(db, user, payload) {
+  const open = currentSession(db);
+  if (open) {
+    const when = new Date(open.openedAt).toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' });
+    if (open.openedBy === user.id) {
+      throw new ApiError(400, `عندك وردية مفتوحة من ${when} (${open.no || ''}) — اقفلها الأول. مفيش ورديتين مفتوحتين في نفس الوقت.`);
+    }
+    throw new ApiError(400, `الدرج مفتوح على وردية ${open.openedByName || 'كاشير تاني'} من ${when}. لازم تقفلها قبل ما تفتح وردية جديدة.`);
+  }
+  assertDayOpen(db, null);
+  const openingFloat = r2(num(payload.openingFloat));
+  if (openingFloat < 0) throw new ApiError(400, 'رصيد البداية مايكونش سالب');
+  const sess = {
+    id: id('cs'),
+    no: db.noSeq('shift', 'W'),
+    day: localDay(),
+    openedAt: nowISO(),
+    openedBy: user.id,
+    openedByName: user.name,
+    openingFloat,
+    v: 2,
+    closedAt: null,
+    closedBy: null,
+    closedByName: '',
+    counted: null,
+    expected: null,
+    difference: null,
+    denoms: null,
+    reason: '',
+    note: '',
+    variance: null,
+    summary: null,
+  };
+  db.cashSessions.unshift(sess);
+  db.logAudit(user, 'cash-open', `${sess.no} - ${openingFloat}`);
+  return sess;
+}
+
+function normalizeDenoms(input) {
+  const out = [];
+  for (const d of Array.isArray(input) ? input : []) {
+    const value = r2(num(d && d.value));
+    const qty = Math.max(0, Math.floor(num(d && d.qty)));
+    if (!(value > 0) || qty <= 0) continue;
+    out.push({ value, qty, amount: r2(value * qty) });
+  }
+  return out.sort((a, b) => b.value - a.value);
+}
+
+// العجز مصروف، والزيادة إيراد. الفرق ماينسحبش من الدرج ويسكت، بيتسجل في
+// اليومية بمستند مربوط بالوردية عشان يبان في التقارير وفي سجل التدقيق.
+function postVariance(db, user, sess, difference, reason) {
+  if (Math.abs(difference) < 0.01) return null;
+  const amount = r2(Math.abs(difference));
+  const label = sess.no || sess.id;
+  const note = `وردية ${label} — ${reason}`.slice(0, 300);
+  if (difference < 0) {
+    const ex = {
+      id: id('e'),
+      no: db.noSeq('expense', 'E'),
+      at: nowISO(),
+      userId: user.id,
+      userName: user.name,
+      category: 'عجز وردية',
+      amount,
+      note,
+      sessionId: sess.id,
+      refType: 'shift-variance',
+      refId: sess.id,
+    };
+    db.expenses.unshift(ex);
+    db.logAudit(user, 'shift-shortage', `${label} - ${amount}`);
+    return { kind: 'shortage', docType: 'expense', docId: ex.id, no: ex.no, amount };
+  }
+  const inc = {
+    id: id('i'),
+    no: db.noSeq('income', 'I'),
+    at: nowISO(),
+    userId: user.id,
+    userName: user.name,
+    category: 'زيادة وردية',
+    amount,
+    note,
+    sessionId: sess.id,
+    refType: 'shift-variance',
+    refId: sess.id,
+  };
+  db.incomes.unshift(inc);
+  db.logAudit(user, 'shift-overage', `${label} - ${amount}`);
+  return { kind: 'overage', docType: 'income', docId: inc.id, no: inc.no, amount };
+}
+
+function closeSession(db, user, payload) {
+  const sess = currentSession(db);
+  if (!sess) throw new ApiError(400, 'مفيش وردية مفتوحة');
+  const denoms = normalizeDenoms(payload.denoms);
+  const denomTotal = r2(denoms.reduce((s, d) => s + d.amount, 0));
+  let counted;
+  if (denoms.length) {
+    counted = denomTotal;
+    if (payload.counted != null && payload.counted !== '' && Math.abs(num(payload.counted) - denomTotal) > 0.009) {
+      throw new ApiError(400, `مجموع الفكة (${denomTotal}) مش مطابق للمبلغ المعدود (${r2(num(payload.counted))})`);
+    }
+  } else {
+    if (payload.counted == null || payload.counted === '') throw new ApiError(400, 'عدّ الفلوس الأول: اكتب الفكة أو المبلغ الموجود في الدرج');
+    counted = r2(num(payload.counted));
+  }
+  if (!(counted >= 0)) throw new ApiError(400, 'المبلغ المعدود مايكونش سالب');
+
+  const summary = sessionSummary(db, sess);
+  const expected = summary.expected;
+  const difference = r2(counted - expected);
+  const reason = String(payload.note || payload.reason || '').trim().slice(0, 300);
+  if (Math.abs(difference) >= 0.01 && reason.length < 3) {
+    throw new ApiError(400, `فيه فرق ${difference} — اكتب سببه قبل التقفيل (الفرق بيتسجل عجز أو زيادة، مش بيتشال).`);
+  }
+
+  sess.closedAt = nowISO();
+  sess.closedBy = user.id;
+  sess.closedByName = user.name;
+  sess.expected = expected;
+  sess.counted = counted;
+  sess.difference = difference;
+  sess.denoms = denoms.length ? denoms : null;
+  sess.denomTotal = denoms.length ? denomTotal : null;
+  sess.reason = reason;
+  sess.note = reason;
+  sess.summary = summary;
+  sess.variance = postVariance(db, user, sess, difference, reason);
+  db.logAudit(user, 'cash-close', `${sess.no || sess.id} - متوقع ${expected} - موجود ${counted} - فرق ${difference}`);
+  return sess;
+}
+
+// ---------- إغلاق اليوم ----------
+
+function shiftsOfDay(db, day) {
+  return (db.cashSessions || [])
+    .filter((s) => localDay(s.openedAt) === day)
+    .slice()
+    .sort((a, b) => new Date(a.openedAt).getTime() - new Date(b.openedAt).getTime());
+}
+
+function openShiftsUpTo(db, day) {
+  const end = dayEnd(day).getTime();
+  return (db.cashSessions || []).filter((s) => !s.closedAt && new Date(s.openedAt).getTime() <= end);
+}
+
+function dayTotals(db, day) {
+  const a = dayStart(day).getTime();
+  const b = dayEnd(day).getTime();
+  const win = (d) => {
+    const t = new Date(d.at).getTime();
+    return t >= a && t <= b;
+  };
+  const completed = (db.sales || []).filter((s) => s.status === 'completed' && win(s));
+  const sales = completed.filter((s) => s.type === 'sale');
+  const returns = completed.filter((s) => s.type === 'return');
+  const expenses = (db.expenses || []).filter((e) => win(e) && !isVarianceDoc(e));
+  const incomes = (db.incomes || []).filter((e) => win(e) && !isVarianceDoc(e));
+  const varianceExpenses = (db.expenses || []).filter((e) => win(e) && isVarianceDoc(e));
+  const varianceIncomes = (db.incomes || []).filter((e) => win(e) && isVarianceDoc(e));
+  const collections = (db.payments || []).filter((p) => win(p));
+  const supplierPays = (db.supplierPayments || []).filter((p) => win(p));
+  const purchases = (db.purchases || []).filter((p) => win(p));
+  const sum = (arr, f) => r2(arr.reduce((s, x) => s + num(f(x)), 0));
+
+  const byMethod = {};
+  for (const k of METHOD_KEYS) byMethod[k] = { sales: 0, returns: 0, count: 0 };
+  for (const s of sales) {
+    const m = normMethod(s.method);
+    byMethod[m].sales = r2(byMethod[m].sales + num(s.total));
+    byMethod[m].count += 1;
+  }
+  for (const r of returns) {
+    const m = normMethod(r.method);
+    byMethod[m].returns = r2(byMethod[m].returns + num(r.total));
+  }
+
+  const shifts = shiftsOfDay(db, day).map((s) => {
+    const sum2 = s.summary || sessionSummary(db, s);
+    return {
+      id: s.id,
+      no: s.no || '',
+      openedAt: s.openedAt,
+      closedAt: s.closedAt,
+      cashier: s.openedByName || '',
+      openingFloat: r2(s.openingFloat),
+      expected: s.expected != null ? r2(s.expected) : sum2.expected,
+      counted: s.counted != null ? r2(s.counted) : null,
+      difference: s.difference != null ? r2(s.difference) : null,
+      closed: !!s.closedAt,
+    };
+  });
+  const closedShifts = shifts.filter((s) => s.closed);
+  const openingCash = shifts.length ? r2(shifts[0].openingFloat) : 0;
+  const closingCash = closedShifts.length ? r2(closedShifts[closedShifts.length - 1].counted || 0) : null;
+  const cashIn = r2(byMethod.cash.sales + sum(sales.filter((s) => normMethod(s.method) === 'credit'), (s) => s.paid) + sum(collections, (p) => p.amount) + sum(incomes, (i) => i.amount));
+  const cashOut = r2(byMethod.cash.returns + sum(expenses, (e) => e.amount) + sum(supplierPays, (p) => p.amount) + sum(purchases, (p) => p.paid));
+
+  return {
+    day,
+    salesCount: sales.length,
+    salesTotal: sum(sales, (s) => s.total),
+    subtotal: sum(sales, (s) => s.subtotal),
+    discountsTotal: sum(sales, (s) => s.discount),
+    taxTotal: sum(sales, (s) => s.tax),
+    returnsCount: returns.length,
+    returnsTotal: sum(returns, (r) => r.total),
+    netSales: r2(sum(sales, (s) => s.total) - sum(returns, (r) => r.total)),
+    byMethod,
+    cashSales: byMethod.cash.sales,
+    cardSales: byMethod.card.sales,
+    walletSales: byMethod.wallet.sales,
+    creditSales: byMethod.credit.sales,
+    creditPaid: sum(sales.filter((s) => normMethod(s.method) === 'credit'), (s) => s.paid),
+    creditDue: sum(sales.filter((s) => normMethod(s.method) === 'credit'), (s) => s.due),
+    collectionsTotal: sum(collections, (p) => p.amount),
+    expensesTotal: sum(expenses, (e) => e.amount),
+    expensesCount: expenses.length,
+    expenses: expenses.map((e) => ({ id: e.id, category: e.category, amount: r2(e.amount), note: e.note || '' })),
+    incomesTotal: sum(incomes, (i) => i.amount),
+    varianceShortage: sum(varianceExpenses, (e) => e.amount),
+    varianceOverage: sum(varianceIncomes, (i) => i.amount),
+    varianceNet: r2(sum(varianceIncomes, (i) => i.amount) - sum(varianceExpenses, (e) => e.amount)),
+    supplierPaid: sum(supplierPays, (p) => p.amount),
+    purchasesTotal: sum(purchases, (p) => p.total),
+    purchasesPaid: sum(purchases, (p) => p.paid),
+    cashIn,
+    cashOut,
+    openingCash,
+    closingCash,
+    shifts,
+    openShifts: shifts.filter((s) => !s.closed),
+  };
+}
+
+function requireOwner(user) {
+  if (!user || user.role !== 'owner') throw new ApiError(403, 'إغلاق اليوم وفتحه للمالك فقط');
+}
+
+function checkDayKey(day) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(day))) throw new ApiError(400, 'تاريخ اليوم غير صحيح');
+  return day;
+}
+
+function closeDay(db, user, payload) {
+  requireOwner(user);
+  const day = checkDayKey((payload && payload.day) || localDay());
+  if (day > localDay()) throw new ApiError(400, 'مش بنقفل يوم لسه ما جاش');
+  const existing = dayCloseFor(db, day);
+  if (existing && existing.status === 'closed') {
+    throw new ApiError(400, `يوم ${day} مقفول بالفعل (${existing.no}). لو محتاج تعدّل فيه، افتحه الأول بسبب مكتوب.`);
+  }
+  const open = openShiftsUpTo(db, day);
+  if (open.length) {
+    const names = open.map((s) => `${s.openedByName || 'كاشير'} (${s.no || ''} من ${new Date(s.openedAt).toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' })})`);
+    throw new ApiError(400, `فيه وردية مفتوحة: ${names.join('، ')}. اقفل كل ورديات اليوم الأول وبعدين اقفل اليوم.`);
+  }
+  const totals = dayTotals(db, day);
+  const at = nowISO();
+  let doc = existing;
+  if (doc) {
+    doc.status = 'closed';
+    doc.closedAt = at;
+    doc.closedBy = user.id;
+    doc.closedByName = user.name;
+    doc.totals = totals;
+  } else {
+    doc = {
+      id: id('dc'),
+      no: db.noSeq('day', 'D'),
+      day,
+      status: 'closed',
+      closedAt: at,
+      closedBy: user.id,
+      closedByName: user.name,
+      totals,
+      reopenings: [],
+    };
+    db.dayCloses.unshift(doc);
+  }
+  db.logAudit(user, 'day-close', `${doc.no} - ${day} - مبيعات ${totals.salesTotal} - مصروفات ${totals.expensesTotal}`);
+  return doc;
+}
+
+function reopenDay(db, user, dayCloseId, payload) {
+  requireOwner(user);
+  const doc = (db.dayCloses || []).find((d) => d.id === dayCloseId);
+  if (!doc) throw new ApiError(404, 'إغلاق اليوم غير موجود');
+  if (doc.status !== 'closed') throw new ApiError(400, 'اليوم ده مش مقفول');
+  const reason = String((payload && (payload.reason || payload.note)) || '').trim().slice(0, 300);
+  if (reason.length < 3) throw new ApiError(400, 'اكتب سبب فتح اليوم — بيتسجل في سجل التدقيق');
+  doc.status = 'reopened';
+  doc.reopenedAt = nowISO();
+  doc.reopenedBy = user.id;
+  doc.reopenedByName = user.name;
+  doc.reopenReason = reason;
+  doc.reopenings = (doc.reopenings || []).concat([{ at: doc.reopenedAt, by: user.id, name: user.name, reason }]);
+  db.logAudit(user, 'day-reopen', `${doc.no} - ${doc.day} - ${reason}`);
+  return doc;
+}
+
+function dayCloseList(db, limit) {
+  return (db.dayCloses || []).slice(0, Math.min(180, Math.max(1, num(limit, 90))));
+}
+
+module.exports = {
+  DENOMS,
+  PAY_METHODS,
+  METHOD_KEYS,
+  methodLabel,
+  normMethod,
+  currentSession,
+  sessionById,
+  sessionSummary,
+  openSession,
+  closeSession,
+  normalizeDenoms,
+  dayCloseFor,
+  isDayLocked,
+  assertDayOpen,
+  dayTotals,
+  shiftsOfDay,
+  openShiftsUpTo,
+  closeDay,
+  reopenDay,
+  dayCloseList,
+};
+
+},
 "server/routes/auth.js": function(module, exports, require){
 'use strict';
 
@@ -2709,7 +3343,7 @@ const { hashSecret, verifySecret, createSession } = require('../lib/auth');
 const { seed, ALL_PERMS, CASHIER_PERMS } = require('../lib/seed');
 const shoptypes = require('../shoptypes');
 const recovery = require('../lib/recovery');
-const { id, str, num, r2, nowISO, daysToExpiry } = require('../lib/util');
+const { id, str, num, r2, nowISO, daysToExpiry, localDay } = require('../lib/util');
 
 function publicUser(u) {
   const perms = u.role === 'owner' ? Object.assign({}, ALL_PERMS) : Object.assign({}, CASHIER_PERMS, u.perms || {});
@@ -2882,6 +3516,8 @@ function register(r) {
       modules: modulesOf(db),
       shopType: shoptypes.get(db.settings.shopType),
       openSession: db.cashSessions.find((s) => !s.closedAt) || null,
+      dayLocked: !!(db.dayCloses || []).find((d) => d.day === localDay() && d.status === 'closed'),
+      dayClose: (db.dayCloses || []).find((d) => d.day === localDay()) || null,
       backupAge: backupAge(db),
       expiry: expiryCounts(db),
       attachments: attachmentTotals(db),
@@ -3150,7 +3786,7 @@ module.exports = { makeCode, normalize, ALPHABET };
 },
 "package.json": function(module){ module.exports = {
   "name": "pengpos",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "private": true,
   "description": "Pengpos - برنامج نقاط بيع عربي للمحلات الصغيرة (Penglake)",
   "main": "server/server.js",
@@ -3904,6 +4540,25 @@ function register(r) {
     ctx.store.audit(ctx.user, 'expense-delete', `${ex.category} - ${ex.amount}`);
     ctx.store.save();
     return { ok: true };
+  });
+
+  // ---------- other income ----------
+  r.get('/api/incomes', (ctx) => {
+    const from = ctx.query.get('from') || '';
+    const to = ctx.query.get('to') || '';
+    let list = ctx.db.incomes.slice();
+    if (from || to) list = inRange(list, from, to);
+    const total = r2(list.reduce((s, i) => s + num(i.amount), 0));
+    return { incomes: list.slice(0, 500), total };
+  });
+
+  r.post('/api/incomes', (ctx) => {
+    if (ctx.user.role !== 'owner' && !(ctx.user.perms && ctx.user.perms.expenses)) {
+      throw new ApiError(403, 'مالكش صلاحية تسجيل الإيرادات');
+    }
+    const inc = logic.addIncome(ctx.db, ctx.user, ctx.body || {});
+    ctx.store.save();
+    return { income: inc };
   });
 
   // ---------- purchases ----------
@@ -5084,6 +5739,7 @@ function register(r) {
     const s = ctx.db.stocktakes.find((x) => x.id === ctx.params.id);
     if (!s) throw new ApiError(404, 'الجرد غير موجود');
     if (s.status !== 'open') throw new ApiError(400, 'الجرد مش مفتوح');
+    logic.assertDayOpen(ctx.db);
     const reason = str((ctx.body || {}).reason, 200) || 'تسوية جرد';
     let posted = 0;
     for (const l of s.lines) {
@@ -5155,6 +5811,54 @@ function register(r) {
 }
 
 module.exports = { register, totals, publicSession, current };
+
+},
+"server/routes/dayclose.js": function(module, exports, require){
+'use strict';
+// إغلاق اليوم: مستند واحد لكل يوم عمل، وأقفال تمنع أي تعديل بعده.
+
+const { ApiError } = require('../lib/router');
+const closing = require('../lib/closing');
+const { localDay, num } = require('../lib/util');
+
+function register(r) {
+  // الشاشة بتقرا منه: إجماليات اليوم لحظة بلحظة، وإغلاق اليوم لو موجود
+  r.get('/api/day/current', (ctx) => {
+    const day = ctx.query.get('day') || localDay();
+    return {
+      day,
+      today: localDay(),
+      close: closing.dayCloseFor(ctx.db, day),
+      totals: closing.dayTotals(ctx.db, day),
+      locked: closing.isDayLocked(ctx.db, day + 'T12:00:00'),
+    };
+  });
+
+  r.get('/api/day/closes', (ctx) => {
+    const list = closing.dayCloseList(ctx.db, num(ctx.query.get('limit'), 90));
+    return { dayCloses: list, count: list.length };
+  });
+
+  r.post('/api/day/close', (ctx) => {
+    const doc = closing.closeDay(ctx.db, ctx.user, ctx.body || {});
+    ctx.store.save();
+    return { dayClose: doc };
+  });
+
+  r.post('/api/day/:id/reopen', (ctx) => {
+    const doc = closing.reopenDay(ctx.db, ctx.user, ctx.params.id, ctx.body || {});
+    ctx.store.save();
+    return { dayClose: doc };
+  });
+
+  r.get('/api/day/:id', (ctx) => {
+    const doc = (ctx.db.dayCloses || []).find((d) => d.id === ctx.params.id);
+    if (!doc) throw new ApiError(404, 'إغلاق اليوم غير موجود');
+    return { dayClose: doc, totals: doc.totals || closing.dayTotals(ctx.db, doc.day) };
+  });
+}
+
+module.exports = { register };
 
 }
 };
