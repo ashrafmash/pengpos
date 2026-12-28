@@ -179,13 +179,14 @@
       .map(
         (p) => `<tr><td><b>${PP.esc(p.no)}</b></td><td class="small">${PP.dt(p.at)}</td><td>${PP.esc(p.supplierName || '—')}</td>
       <td class="num money">${PP.money(p.total)}</td><td class="num">${PP.money(p.paid)}</td><td class="num">${p.due ? PP.money(p.due) : ''}</td>
-      <td style="white-space:nowrap">${PP.attach.btn(p, 'purchase', p.id)} <button class="btn sm ghost" data-p="${p.id}">تفاصيل</button></td></tr>`
+      <td style="white-space:nowrap">${PP.attach.btn(p, 'purchase', p.id)} <button class="btn sm ghost" data-p="${p.id}">تفاصيل</button>${p.returnedTotal ? ` <span class="tag warn">مرتجع ${PP.money(p.returnedTotal)}</span>` : ''} <button class="btn sm ghost" data-pret="${p.id}">مرتجع</button></td></tr>`
       )
       .join('') || '<tr><td colspan="7"><div class="empty">مفيش مشتريات</div></td></tr>'}
     </tbody></table></div>`;
 
     PP.attach.wire(host);
     host.querySelector('#newP').onclick = () => purchaseForm(prod.products, sup.suppliers);
+    $$('[data-pret]', host).forEach((b) => (b.onclick = () => purchaseReturn(res.purchases.find((x) => x.id === b.dataset.pret))));
     $$('[data-p]', host).forEach((b) => (b.onclick = () => {
       const p = res.purchases.find((x) => x.id === b.dataset.p);
       PP.modal({
@@ -204,6 +205,62 @@
         },
       });
     }));
+  }
+
+  // مرتجع مشتريات: بضاعة بترجع للمورد — المخزون والتكلفة ورصيد المورد بيتصلحوا
+  async function purchaseReturn(p) {
+    const res = await PP.get('/api/purchases/' + p.id);
+    const full = res.purchase;
+    const left = {};
+    res.remaining.forEach((r) => (left[r.index] = r.qty));
+    const returnedOf = (i) => {
+      let n = 0;
+      res.returns.forEach((r) => (r.lines || []).forEach((l) => { if ((l.lineIndex != null ? l.lineIndex : 0) === i) n += Number(l.qty) || 0; }));
+      return n;
+    };
+    const m = PP.modal({
+      title: 'مرتجع من أمر شراء ' + full.no,
+      wide: true,
+      body: `<div class="alert info">البضاعة هتخرج من المخزون، ومتوسط التكلفة هيرجع زي ما كان، ورصيد المورد هيقل بقيمة المرتجع. لو الأمر مدفوع بالكامل، الرصيد هيبقى له (دفعنا أكتر من المستحق).</div>
+      <div class="table-wrap"><table class="tbl"><thead><tr><th>الصنف</th><th class="num">الكمية</th><th class="num">اترجعت</th><th class="num">المتبقي</th><th class="num">المرتجع</th></tr></thead><tbody>
+      ${full.lines
+        .map(
+          (l, i) => `<tr><td>${PP.esc(l.name)} <span class="small muted">${PP.esc(l.unit || '')}</span></td>
+        <td class="num">${PP.qty(l.qty)}</td><td class="num">${PP.qty(returnedOf(i))}</td><td class="num">${PP.qty(left[i] || 0)}</td>
+        <td class="num"><input class="input pretQ" data-i="${i}" type="number" step="0.001" min="0" max="${left[i] || 0}" value="0" style="width:90px;text-align:center" ${left[i] ? '' : 'disabled'}></td></tr>`
+        )
+        .join('')}
+      </tbody></table></div>
+      <div class="field" style="margin-top:10px"><label>سبب الاسترجاع</label><input class="input" id="pretNote" value="مرتجع للمورد"></div>
+      <div class="sumrow total"><span>قيمة المرتجع</span><span id="pretTotal">0.00</span></div>`,
+      footer: `<button class="btn warn" id="doPret">تنفيذ المرتجع</button><button class="btn ghost" data-close>إلغاء</button>`,
+      onOpen: (mm) => {
+        const sum = () => {
+          let t = 0;
+          $$('.pretQ', mm.body).forEach((inp) => {
+            const i = Number(inp.dataset.i);
+            t += (Number(inp.value) || 0) * (Number(full.lines[i].cost) || 0);
+          });
+          mm.body.querySelector('#pretTotal').textContent = PP.money(t) + ' ' + PP.currency();
+        };
+        $$('.pretQ', mm.body).forEach((inp) => (inp.oninput = sum));
+        sum();
+        mm.root.querySelector('#doPret').onclick = async () => {
+          const lines = $$('.pretQ', mm.body)
+            .map((inp) => ({ index: Number(inp.dataset.i), qty: Number(inp.value) || 0 }))
+            .filter((x) => x.qty > 0);
+          if (!lines.length) return PP.toast('حدد كمية واحدة على الأقل', 'warn');
+          try {
+            const r = await PP.post('/api/purchases/' + full.id + '/return', { lines, note: mm.body.querySelector('#pretNote').value });
+            mm.close();
+            PP.toast('تم المرتجع — ' + r.purchaseReturn.no + ' بقيمة ' + PP.money(r.purchaseReturn.total), 'ok');
+            PP.route();
+          } catch (e) {
+            PP.err(e);
+          }
+        };
+      },
+    });
   }
 
   function purchaseForm(products, suppliers) {
@@ -292,7 +349,7 @@
       .map(
         (s) => `<tr><td><b>${PP.esc(s.name)}</b></td><td dir="ltr" style="text-align:right">${PP.esc(s.phone || '')}</td>
       <td class="num money" style="color:${Number(s.balance) > 0 ? 'var(--danger)' : 'inherit'}">${PP.money(s.balance)}</td>
-      <td style="white-space:nowrap">${Number(s.balance) > 0 ? `<button class="btn sm ok" data-pay="${s.id}">سداد</button>` : ''}<button class="btn sm ghost" data-pays="${s.id}">مدفوعات</button><button class="btn sm ghost" data-edit="${s.id}">تعديل</button></td></tr>`
+      <td style="white-space:nowrap">${Number(s.balance) > 0 ? `<button class="btn sm ok" data-pay="${s.id}">سداد</button>` : ''}<button class="btn sm ghost" data-st="${s.id}">كشف حساب</button><button class="btn sm ghost" data-pays="${s.id}">مدفوعات</button><button class="btn sm ghost" data-edit="${s.id}">تعديل</button></td></tr>`
       )
       .join('') || '<tr><td colspan="4"><div class="empty">مفيش موردين</div></td></tr>'}
     </tbody></table></div>`;
@@ -334,6 +391,7 @@
       PP.attach.wire(m.root);
     };
     $$('[data-pays]', host).forEach((b) => (b.onclick = () => payments(res.suppliers.find((x) => x.id === b.dataset.pays))));
+    $$('[data-st]', host).forEach((b) => (b.onclick = () => statementModal('supplier', b.dataset.st)));
     host.querySelector('#addS').onclick = () => form(null);
     $$('[data-edit]', host).forEach((b) => (b.onclick = () => form(res.suppliers.find((x) => x.id === b.dataset.edit))));
     $$('[data-pay]', host).forEach((b) => (b.onclick = async () => {
@@ -392,6 +450,30 @@
       PP.route();
     }));
   }
+
+  // كشف حساب مطبوع — عميل أو مورد (نفس الشكل، والحساب جاي من المستندات)
+  async function statementModal(kind, id) {
+    const base = kind === 'customer' ? '/api/customers/' : '/api/suppliers/';
+    const st = await PP.get(base + id + '/statement');
+    const isCust = kind === 'customer';
+    PP.modal({
+      title: 'كشف حساب — ' + st.partner.name,
+      wide: true,
+      body: `<div class="kv" style="margin-bottom:10px">
+        <dt>${isCust ? 'عليه' : 'مستحق له'} آخر المدة</dt><dd style="color:${st.closing > 0 ? 'var(--danger)' : 'inherit'}">${PP.money(st.closing)} ${PP.currency()}</dd>
+        <dt>رصيد أول المدة</dt><dd>${PP.money(st.opening)}</dd>
+        <dt>عدد الحركات</dt><dd>${st.rows.length}</dd>
+      </div>
+      <div class="table-wrap"><table class="tbl"><thead><tr><th>التاريخ</th><th>البيان</th><th class="num">${isCust ? 'عليه' : 'دفعنا'}</th><th class="num">${isCust ? 'دفع/مرتجع' : 'علينا'}</th><th class="num">الرصيد</th></tr></thead><tbody>
+      ${st.rows.map((r) => `<tr><td class="small">${PP.dt(r.at)}</td><td>${PP.esc(r.label)}</td><td class="num">${r.debit ? PP.money(r.debit) : ''}</td><td class="num">${r.credit ? PP.money(r.credit) : ''}</td><td class="num">${PP.money(r.balance)}</td></tr>`).join('') || '<tr><td colspan="5"><div class="empty">مفيش حركة</div></td></tr>'}
+      </tbody></table></div>`,
+      footer: `<button class="btn" id="stPrint">طباعة / PDF</button><button class="btn ghost" data-close>إغلاق</button>`,
+      onOpen: (mm) => {
+        mm.root.querySelector('#stPrint').onclick = () => PP.openPrint('/print/statement/' + kind + '/' + id);
+      },
+    });
+  }
+  PP.statementModal = statementModal;
 
   PP.views.sales = { render: renderSales };
   PP.views.purchases = { render: renderPurchases };

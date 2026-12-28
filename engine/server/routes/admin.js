@@ -17,6 +17,43 @@ const ATT_DOCS = {
 };
 const ATT_MAX_BYTES = 4 * 1024 * 1024;
 
+function normName(s) {
+  return String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
+}
+
+// فحص النسخة قبل ما نلمس البيانات: كل مستند لازم يشاور على صنف موجود
+function restoreProblems(data) {
+  const problems = [];
+  const productIds = new Set((data.products || []).map((p) => p.id));
+  const checkDoc = (doc, label) => {
+    for (const l of doc.lines || []) {
+      if (!l || !l.productId) continue;
+      if (!productIds.has(l.productId)) {
+        problems.push(label + ' فيها صنف مش موجود في النسخة (' + (l.name || l.productId) + ')');
+        return;
+      }
+    }
+  };
+  for (const s of data.sales || []) checkDoc(s, (s.type === 'return' ? 'مرتجع ' : 'فاتورة ') + (s.no || s.id));
+  for (const p of data.purchases || []) checkDoc(p, 'أمر شراء ' + (p.no || p.id));
+  for (const r of data.purchaseReturns || []) checkDoc(r, 'مرتجع شراء ' + (r.no || r.id));
+  for (const b of data.batches || []) {
+    if (b && b.productId && !productIds.has(b.productId)) {
+      problems.push('تشغيلة ' + (b.batchNo || b.id) + ' مرتبطة بصنف مش موجود');
+      break;
+    }
+  }
+  const saleIds = new Set((data.sales || []).map((s) => s.id));
+  for (const s of data.sales || []) {
+    if (s.returnOf && !saleIds.has(s.returnOf)) {
+      problems.push('مرتجع ' + (s.no || s.id) + ' مرتبط بفاتورة مش موجودة في النسخة');
+      break;
+    }
+  }
+  if (!(data.users || []).some((u) => u && u.role === 'owner')) problems.push('النسخة مفيهاش حساب مالك');
+  return problems;
+}
+
 function attDoc(ctx, docType, docId) {
   const meta = ATT_DOCS[docType];
   if (!meta) throw new ApiError(400, 'نوع المستند غير معروف');
@@ -213,7 +250,27 @@ function register(r) {
     if (!Array.isArray(data.users) || !data.users.length) throw new ApiError(400, 'النسخة الاحتياطية مفيهاش مستخدمين');
     if (!data.settings || !shoptypes.get(data.settings.shopType)) throw new ApiError(400, 'نوع المحل في النسخة غير معروف');
     if (!Array.isArray(data.audit)) data.audit = [];
-    if (!data.counters) data.counters = { sale: 0, purchase: 0, job: 0, production: 0, expense: 0 };
+    if (!Array.isArray(data.purchaseReturns)) data.purchaseReturns = [];
+    if (!data.counters) data.counters = { sale: 0, purchase: 0, purchaseReturn: 0, job: 0, production: 0, expense: 0, stocktake: 0 };
+
+    // 1) تأكيد بالكتابة: اسم المحل اللي في النسخة نفسه
+    const backupShop = normName((data.settings && data.settings.shopName) || '');
+    const typed = normName(b.confirmShopName);
+    if (!typed) throw new ApiError(400, 'لازم تكتب اسم المحل اللي في النسخة للتأكيد: "' + backupShop + '"');
+    if (typed !== backupShop) throw new ApiError(400, 'الاسم اللي كتبته مش مطابق لاسم المحل في النسخة. الصح: "' + backupShop + '"');
+
+    // 2) فحص إن كل مستند بيشاور على صنف موجود
+    const problems = restoreProblems(data);
+    if (problems.length) {
+      throw new ApiError(400, problems[0] + (problems.length > 1 ? ' (وكمان ' + (problems.length - 1) + ' مشكلة تانية)' : ''));
+    }
+
+    // 3) المستخدمين الحاليين ما بيتستبدلوش: حساباته تفضل زي ما هي،
+    //    وأي مستخدم في النسخة مش موجود عندنا بيتضاف
+    const currentUsers = Array.isArray(ctx.store.data && ctx.store.data.users) ? ctx.store.data.users.slice() : [];
+    const currentNames = new Set(currentUsers.map((u) => u.username));
+    const added = (data.users || []).filter((u) => u && u.username && !currentNames.has(u.username));
+    data.users = currentUsers.concat(added);
 
     // safety copy of the current database before overwriting it
     const fs = require('fs');
@@ -239,14 +296,22 @@ function register(r) {
     ctx.store.save(true);
     ctx.db = ctx.store.data;
 
-    // the session user may not exist in the restored database
+    // جلسة المستخدم الحالي بتفضل شغالة، لأن حساباته ما اتلمستش
     const me = ctx.db.users.find((u) => u.id === ctx.user.id);
     if (!me) {
       const s = require('../lib/auth').createSession(owner, ctx.key);
       ctx.setSession(s.token);
-      return { ok: true, relogin: false, csrf: s.csrf, user: { id: owner.id, name: owner.name, role: owner.role }, attachments: attsRestored };
+      return {
+        ok: true,
+        keptSession: false,
+        csrf: s.csrf,
+        user: { id: owner.id, name: owner.name, role: owner.role },
+        attachments: attsRestored,
+        usersKept: currentUsers.length,
+        usersAdded: added.length,
+      };
     }
-    return { ok: true, relogin: true, attachments: attsRestored };
+    return { ok: true, keptSession: true, attachments: attsRestored, usersKept: currentUsers.length, usersAdded: added.length };
   });
 }
 

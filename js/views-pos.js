@@ -296,7 +296,7 @@
     host.innerHTML = `<div class="pos">
       <section class="pos-products">
         <div class="pos-search">
-          <input class="input" id="q" placeholder="ابحث بالاسم أو امسح الباركود… (F2)" autocomplete="off">
+          <input class="input" id="q" placeholder="${window.matchMedia && window.matchMedia('(max-width: 820px)').matches ? 'ابحث بالاسم أو امسح الباركود…' : 'ابحث بالاسم أو امسح الباركود… (F2)'}" autocomplete="off">
           <button class="btn ghost" id="scanBtn" title="امسح الباركود بكاميرا الموبايل">${PP.svg('barcode', 20)}</button>
           <button class="btn ghost" id="newProdQuick" title="صنف جديد">+</button>
         </div>

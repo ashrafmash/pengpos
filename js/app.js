@@ -6,11 +6,11 @@
   const app = document.getElementById('app');
 
   const NAV = [
-    { key: 'pos', label: 'نقطة البيع', icon: 'pos', view: 'pos', perm: 'sales' },
-    { key: 'sales', label: 'الفواتير', icon: 'sales', view: 'sales', perm: 'sales' },
-    { key: 'products', label: 'الأصناف', icon: 'products', view: 'products', perm: 'products' },
+    { key: 'pos', label: 'نقطة البيع', icon: 'pos', view: 'pos', perm: 'sales', primary: true },
+    { key: 'sales', label: 'الفواتير', icon: 'sales', view: 'sales', perm: 'sales', primary: true },
+    { key: 'products', label: 'الأصناف', icon: 'products', view: 'products', perm: 'products', primary: true },
     { key: 'categories', label: 'التصنيفات', icon: 'tree', view: 'categories', perm: 'products' },
-    { key: 'stock', label: 'المخزون', icon: 'stock', view: 'stock', perm: 'stock' },
+    { key: 'stock', label: 'المخزون', icon: 'stock', view: 'stock', perm: 'stock', primary: true },
     { key: 'stocktake', label: 'الجرد', icon: 'clipboard', view: 'stocktake', perm: 'stock' },
     { key: 'expiry', label: 'الصلاحية', icon: 'alert', view: 'expiry', perm: 'stock' },
     { key: 'purchases', label: 'المشتريات', icon: 'purchases', view: 'purchases', perm: 'purchases', owner: true },
@@ -43,6 +43,51 @@
     PP.state.openSession = me.openSession;
   }
   PP.adopt = adopt;
+
+  /* ================= كود استرجاع كلمة السر ================= */
+  function recoveryFileText(code) {
+    const shop = (PP.state.settings && PP.state.settings.shopName) || '';
+    return [
+      'كود استرجاع كلمة السر — Pengpos',
+      '--------------------------------',
+      'المحل: ' + shop,
+      'التاريخ: ' + new Date().toLocaleString('ar-EG'),
+      'كود الاسترجاع: ' + code,
+      '',
+      'لو نسيت كلمة سر المالك: افتح البرنامج، من شاشة الدخول اضغط «نسيت كلمة السر؟»،',
+      'واكتب الكود ده مع كلمة سر جديدة. الكود بيتغير بعد كل استخدام.',
+      '',
+      'احتفظ بالملف ده بعيد عن التليفون نفسه (درايف، فلاشة، أو ورقة في مكان آمن).',
+      'من غيره مفيش طريق لفتح البرنامج لو كلمة السر ضاعت، لأن البيانات على الجهاز بس.',
+    ].join('\n');
+  }
+
+  function showRecoveryCode(code, opts) {
+    opts = opts || {};
+    const shop = (PP.state.settings && PP.state.settings.shopName) || '';
+    PP.modal({
+      title: opts.first ? 'كود استرجاع كلمة السر — اكتبه دلوقتي' : 'كود استرجاع جديد',
+      body: `<div class="alert warn">ده الطريق الوحيد لفتح البرنامج لو نسيت كلمة السر: البرنامج بيشتغل من غير إنترنت ومفيش إيميل يبعت كود. الكود بيتعرض مرة واحدة بس ومش بيتخزن في البرنامج بشكل مقروء.</div>
+        <div id="recCode" style="font-family:ui-monospace,monospace;font-size:21px;letter-spacing:2px;text-align:center;padding:14px 8px;border:1px dashed var(--line-strong);border-radius:10px;direction:ltr;background:var(--surface-2)">${PP.esc(code)}</div>
+        <div class="hint">انزّل ملف الاسترجاع واحفظه بره التليفون، أو اكتب الكود على ورقة.</div>`,
+      footer: `<button class="btn" id="recCopy">نسخ الكود</button><button class="btn" id="recDl">تنزيل ملف الاسترجاع</button><button class="btn ok" data-close>حفظته</button>`,
+      noAutofocus: true,
+      onOpen: (m) => {
+        m.root.querySelector('#recCopy').onclick = async () => {
+          try {
+            await navigator.clipboard.writeText(code);
+            PP.toast('اتنسخ الكود', 'ok');
+          } catch (e) {
+            PP.toast('انسخه بإيدك من فوق', 'warn');
+          }
+        };
+        m.root.querySelector('#recDl').onclick = () => {
+          PP.downloadText('pengpos-recovery-' + (shop ? 'shop' : 'code') + '.txt', recoveryFileText(code));
+        };
+      },
+    });
+  }
+  PP.showRecoveryCode = showRecoveryCode;
 
   /* ================= setup wizard ================= */
   function showSetup(status) {
@@ -85,6 +130,7 @@
         <button class="btn lg block" type="submit">تسطيب وبدء الشغل</button>
       </form>
       <div class="hint">البيانات بتتحفظ على الجهاز ده بس، والبرنامج بيشتغل من غير إنترنت.</div>
+      <div class="hint center" style="margin-top:6px">الإصدار ${PP.esc(PP.state.version || '')}</div>
     </div></div>`;
 
     let printMode = 'screen';
@@ -143,6 +189,7 @@
         renderShell();
         location.hash = '#/pos';
         route();
+        if (res.recoveryCode) showRecoveryCode(res.recoveryCode, { first: true });
       } catch (ex) {
         btn.disabled = false;
         err.innerHTML = `<div class="err">${PP.esc(ex.message)}</div>`;
@@ -172,6 +219,8 @@
         <div class="btn-row" style="margin-top:10px"><button class="btn ghost block" id="pinClear">مسح</button></div>
         <div id="pinErr"></div>
       </div>
+      <button class="btn ghost block" id="forgotBtn" style="margin-top:10px">نسيت كلمة السر؟</button>
+      <div class="hint center" style="margin-top:8px">الإصدار ${PP.esc(PP.state.version || '')}</div>
     </div></div>`;
 
     const tabs = PP.$$('.tab');
@@ -183,6 +232,8 @@
         $('#pinBox').style.display = mode === 'pin' ? '' : 'none';
       })
     );
+
+    $('#forgotBtn').onclick = () => forgotPassword();
 
     $('#loginUser').addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -261,6 +312,57 @@
   }
   PP.showLogin = showLogin;
 
+  // نداء مباشر من غير PP.api: الخطأ 401 هنا معناه «كود غلط» مش «الجلسة انتهت»
+  async function rawPost(url, body) {
+    const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    let data = null;
+    try {
+      data = await res.json();
+    } catch (e) {
+      data = null;
+    }
+    if (!res.ok) throw new Error((data && data.error) || 'حصل خطأ (' + res.status + ')');
+    return data || {};
+  }
+
+  function forgotPassword() {
+    PP.modal({
+      title: 'استرجاع كلمة السر',
+      body: `<div class="alert info">اكتب كود الاسترجاع اللي ظهر وقت التسطيب، وحدد كلمة سر جديدة. الكود بيتغير بعد كل استخدام.</div>
+        <div class="field"><label>كود الاسترجاع</label><input class="input" id="rcCode" dir="ltr" style="text-align:left" placeholder="XXXX-XXXX-XXXX-XXXX" autocomplete="off"></div>
+        <div class="field"><label>كلمة السر الجديدة (8 حروف على الأقل)</label><input class="input" type="password" id="rcPass" autocomplete="new-password"></div>
+        <div class="field"><label>تأكيد كلمة السر</label><input class="input" type="password" id="rcPass2" autocomplete="new-password"></div>
+        <div id="rcErr"></div>`,
+      footer: `<button class="btn ok" id="rcGo">تغيير كلمة السر</button><button class="btn ghost" data-close>إلغاء</button>`,
+      onOpen: (m) => {
+        m.root.querySelector('#rcGo').onclick = async () => {
+          const code = m.body.querySelector('#rcCode').value;
+          const p1 = m.body.querySelector('#rcPass').value;
+          const p2 = m.body.querySelector('#rcPass2').value;
+          const err = m.body.querySelector('#rcErr');
+          const btn = m.root.querySelector('#rcGo');
+          err.innerHTML = '';
+          if (p1 !== p2) {
+            err.innerHTML = '<div class="err">كلمتا السر مش متطابقتين</div>';
+            return;
+          }
+          btn.disabled = true;
+          try {
+            const r = await rawPost('/api/recover', { code: code, password: p1 });
+            m.close();
+            if (r.recoveryCode) showRecoveryCode(r.recoveryCode, { first: false });
+            PP.toast('اتغيرت كلمة السر. سجل الدخول بالجديدة.', 'ok');
+            const f = $('#loginUser');
+            if (f && r.username) f.username.value = r.username;
+          } catch (e) {
+            btn.disabled = false;
+            err.innerHTML = `<div class="err">${PP.esc(e.message)}</div>`;
+          }
+        };
+      },
+    });
+  }
+
   /* ================= shell ================= */
   function renderShell() {
     const s = PP.state.settings;
@@ -288,7 +390,7 @@
     const items = PP.navItems();
     items.forEach((n) => {
       const b = document.createElement('button');
-      b.className = 'nav-item';
+      b.className = 'nav-item' + (n.primary ? ' nav-primary' : '');
       b.dataset.view = n.view;
       b.innerHTML = `<span class="ico">${PP.svg(n.icon, 18)}</span><span>${PP.esc(n.label)}</span>`;
       b.onclick = () => {
@@ -296,6 +398,13 @@
       };
       nav.appendChild(b);
     });
+    // على الموبايل: 4 شاشات أساسية وزرار «المزيد» بيفتح الباقي — عشان مفيش
+    // اسم تاب يتقص على شاشة 412 بكسل
+    const more = document.createElement('button');
+    more.className = 'nav-item nav-more';
+    more.innerHTML = `<span class="ico">${PP.svg('more', 18)}</span><span>المزيد</span>`;
+    more.onclick = () => openMoreSheet();
+    nav.appendChild(more);
 
     $('#logoutBtn').onclick = async () => {
       try {
@@ -309,6 +418,31 @@
     updateExpiryPill(PP.state.me);
     window.addEventListener('hashchange', route);
   }
+
+  function openMoreSheet() {
+    const rest = PP.navItems().filter((n) => !n.primary);
+    if (!rest.length) return PP.toast('مفيش شاشات تانية', 'warn');
+    PP.modal({
+      title: 'باقي الشاشات',
+      body: `<div class="more-grid">${rest
+        .map((n) => `<button class="more-item" data-more-view="${n.view}"><span class="ico">${PP.svg(n.icon, 22)}</span><span>${PP.esc(n.label)}</span></button>`)
+        .join('')}</div>`,
+      footer: `<button class="btn ghost" data-close>إغلاق</button>`,
+      noAutofocus: true,
+      onOpen: (m) => {
+        PP.$$('[data-more-view]', m.root).forEach((b) => {
+          b.onclick = () => {
+            const v = b.dataset.moreView;
+            m.close();
+            PP.go(v);
+          };
+        });
+      },
+    });
+  }
+  PP.openMoreSheet = openMoreSheet;
+
+  PP.renderShell = renderShell;
 
   // the one alert he should not have to go looking for: something has gone off
   function updateExpiryPill(me) {
@@ -398,6 +532,7 @@
   (async function boot() {
     try {
       const status = await PP.get('/api/status');
+      PP.state.version = status.version || '';
       if (!status.installed) {
         showSetup(status);
         return;

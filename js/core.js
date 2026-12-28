@@ -58,7 +58,7 @@
     }
     if (PP.state.csrf) opts.headers['X-CSRF-Token'] = PP.state.csrf;
     const res = await fetch(path, opts);
-    if (res.status === 401) {
+    if (res.status === 401 && !/^\/api\/(login|recover)/.test(path)) {
       PP.state.me = null;
       if (window.PP.showLogin) window.PP.showLogin('انتهت الجلسة. سجل الدخول تاني.');
       throw new Error('انتهت الجلسة');
@@ -312,6 +312,20 @@
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(href), 20000);
+  };
+
+  // تنزيل نص جاهز (زي ملف كود الاسترجاع) من غير سيرفر
+  PP.downloadText = function (name, text, mime) {
+    const blob = new Blob([text], { type: mime || 'text/plain;charset=utf-8' });
+    const a = document.createElement('a');
+    const href = URL.createObjectURL(blob);
+    a.href = href;
+    a.download = name;
+    a.rel = 'noopener';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(href), 10000);
   };
 
   PP.debounce = function (fn, ms) {

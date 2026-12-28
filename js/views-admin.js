@@ -183,7 +183,7 @@
   }
 
   function usersTab(body, users) {
-    body.innerHTML = `<div class="page-head"><h3>المستخدمين</h3><div class="spacer"></div><button class="btn" id="addU">+ مستخدم جديد</button></div>
+    body.innerHTML = `<div class="page-head"><h3>المستخدمين</h3><div class="spacer"></div><button class="btn ghost" id="newRec">كود استرجاع جديد</button><button class="btn" id="addU">+ مستخدم جديد</button></div>
     <div class="table-wrap"><table class="tbl"><thead><tr><th>الاسم</th><th>اسم المستخدم</th><th>الصلاحية</th><th>الحالة</th><th></th></tr></thead><tbody>
     ${users
       .map(
@@ -197,6 +197,15 @@
     <div class="hint">الكاشير بيدخل بالرقم السري من شاشة الدخول. المالك بيشوف كل حاجة.</div>`;
 
     body.querySelector('#addU').onclick = () => userForm(null);
+    body.querySelector('#newRec').onclick = async () => {
+      if (!(await PP.confirmBox('كود الاسترجاع القديم هيبقى مش صالح. نطلع كود جديد؟', { okText: 'كود جديد' }))) return;
+      try {
+        const r = await PP.post('/api/me/recovery', {});
+        PP.showRecoveryCode(r.recoveryCode, { first: false });
+      } catch (e) {
+        PP.err(e);
+      }
+    };
     $$('[data-perms]', body).forEach((b) => (b.onclick = () => userForm(users.find((x) => x.id === b.dataset.perms))));
     $$('[data-edit]', body).forEach((b) => (b.onclick = async () => {
       const u = users.find((x) => x.id === b.dataset.edit);
@@ -291,9 +300,10 @@
         <button class="btn" id="dl">تنزيل نسخة احتياطية</button>
         <hr style="border:0;border-top:1px solid var(--line);margin:16px 0">
         <h3>استعادة نسخة</h3>
-        <div class="alert danger">الاستعادة بتستبدل كل البيانات الحالية. البرنامج بيعمل نسخة أمان تلقائية قبل الاستبدال.</div>
+        <div class="alert danger">الاستعادة بتستبدل كل البيانات الحالية. البرنامج بيعمل نسخة أمان تلقائية قبل الاستبدال، وحسابات المستخدمين الحالية بتفضل زي ما هي.</div>
         <input class="input" type="file" id="restoreFile" accept=".json,application/json">
-        <button class="btn danger" id="restoreBtn" style="margin-top:8px">استعادة</button>
+        <div id="restorePreview"></div>
+        <button class="btn danger" id="restoreBtn" style="margin-top:8px" disabled>استعادة</button>
       </div>
       <div class="card"><h3>النسخ اليومية التلقائية</h3>
         <p class="small muted">البرنامج بيحفظ نسخة داخلية كل يوم على التليفون وبيحتفظ بآخر 14 يوم. دي للحالات الطارئة على نفس الجهاز، ومش بديل عن نسخة خارجية تنزّلها على فلاشة أو درايف.</p>
@@ -306,16 +316,65 @@
       PP.download('/api/backup/download');
       PP.toast('بيتم تنزيل النسخة', 'ok');
     };
-    body.querySelector('#restoreBtn').onclick = async () => {
-      const f = body.querySelector('#restoreFile').files[0];
-      if (!f) return PP.toast('اختار ملف النسخة الأول', 'warn');
-      if (!(await PP.confirmBox('الاستعادة هتستبدل كل البيانات الحالية. متأكد؟', { danger: true, okText: 'استعادة' }))) return;
+
+    // الاستعادة بخطوتين: نقرا الملف ونعرض اللي فيه، وبعدها المستخدم بيكتب
+    // اسم المحل اللي في النسخة بنفسه — مش زرار واحد يمسح كل حاجة.
+    let pending = null;
+    const preview = body.querySelector('#restorePreview');
+    const btn = body.querySelector('#restoreBtn');
+    body.querySelector('#restoreFile').onchange = async (e) => {
+      pending = null;
+      btn.disabled = true;
+      preview.innerHTML = '';
+      const f = e.target.files && e.target.files[0];
+      if (!f) return;
+      let parsed = null;
       try {
         const text = await f.text();
-        const res = await PP.post('/api/backup/restore', { data: text });
-        PP.toast('تمت الاستعادة', 'ok');
-        setTimeout(() => location.reload(), 800);
+        parsed = JSON.parse(text);
+      } catch (err) {
+        preview.innerHTML = '<div class="err">الملف ده مش نسخة احتياطية صحيحة (JSON غلط).</div>';
+        return;
+      }
+      const data = parsed && parsed.data ? parsed.data : parsed;
+      if (!data || !data.settings || !Array.isArray(data.users)) {
+        preview.innerHTML = '<div class="err">الملف مفيهوش بيانات برنامج.</div>';
+        return;
+      }
+      const shop = String(data.settings.shopName || '');
+      const counts = {
+        products: (data.products || []).length,
+        sales: (data.sales || []).length,
+        customers: (data.customers || []).length,
+        users: (data.users || []).length,
+      };
+      preview.innerHTML = `<div class="alert info" style="margin-top:10px">
+        <b>النسخة دي لمحل: ${PP.esc(shop || 'بدون اسم')}</b>
+        <div class="small" style="margin-top:4px">${counts.products} صنف · ${counts.sales} فاتورة · ${counts.customers} عميل · ${counts.users} مستخدم${parsed.exportedAt ? ' · اتصدرت ' + PP.dt(parsed.exportedAt) : ''}</div>
+      </div>
+      <div class="field"><label>اكتب اسم المحل اللي فوق للتأكيد</label>
+        <input class="input" id="confirmName" autocomplete="off" placeholder="${PP.esc(shop)}">
+        <div class="hint">لازم الاسم يطابق حرف بحرف. لو مش عايز تستعيد، سيب الخانة فاضية.</div></div>`;
+      pending = { text: JSON.stringify(parsed), shop: shop };
+      const nameInput = preview.querySelector('#confirmName');
+      const sync = () => {
+        btn.disabled = !(pending && nameInput.value.trim().replace(/\s+/g, ' ') === shop.trim().replace(/\s+/g, ' '));
+      };
+      nameInput.oninput = sync;
+      sync();
+    };
+
+    btn.onclick = async () => {
+      if (!pending) return PP.toast('اختار ملف النسخة الأول', 'warn');
+      const typed = (preview.querySelector('#confirmName').value || '').trim();
+      if (!(await PP.confirmBox('الاستعادة هتستبدل بيانات المحل الحالية بنسخة "' + pending.shop + '". متأكد؟', { danger: true, okText: 'استعادة' }))) return;
+      btn.disabled = true;
+      try {
+        const res = await PP.post('/api/backup/restore', { data: pending.text, confirmShopName: typed });
+        PP.toast('تمت الاستعادة' + (res && res.usersAdded ? ' — اتضاف ' + res.usersAdded + ' مستخدم' : ''), 'ok');
+        setTimeout(() => location.reload(), 900);
       } catch (e) {
+        btn.disabled = false;
         PP.err(e);
       }
     };
@@ -326,7 +385,7 @@
       <h3>Pengpos</h3>
       <p>برنامج نقاط بيع عربي للمحلات الصغيرة — بيشتغل على جهاز المحل ومن غير إنترنت، والبيانات بتتحفظ في مجلد البرنامج.</p>
       <div class="kv" style="margin:12px 0">
-        <dt>الإصدار</dt><dd>1.2.0</dd>
+        <dt>الإصدار</dt><dd>${PP.esc(PP.state.version || '')}</dd>
         <dt>نوع المحل</dt><dd>${PP.esc((me.shopType || {}).name || '')}</dd>
         <dt>من</dt><dd>Penglake — برامج مجانية للمشاريع الصغيرة</dd>
       </div>

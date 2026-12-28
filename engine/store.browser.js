@@ -69,7 +69,7 @@ class BrowserStore {
     if (!db) return db;
     // A database saved by an earlier build may be missing a collection the
     // current one expects; add the empty ones instead of failing on them.
-    for (const k of ['categories', 'products', 'customers', 'suppliers', 'sales', 'purchases', 'expenses', 'payments', 'supplierPayments', 'cashSessions', 'stockMoves', 'jobs', 'productions', 'stocktakes', 'batches', 'audit', 'users']) {
+    for (const k of ['categories', 'products', 'customers', 'suppliers', 'sales', 'purchases', 'expenses', 'payments', 'supplierPayments', 'cashSessions', 'stockMoves', 'jobs', 'productions', 'stocktakes', 'batches', 'audit', 'users', 'purchaseReturns']) {
       if (!Array.isArray(db[k])) db[k] = [];
     }
     if (!db.settings) db.settings = {};

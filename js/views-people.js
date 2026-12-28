@@ -88,20 +88,23 @@
   }
 
   async function statement(id) {
-    const res = await PP.get('/api/customers/' + id);
-    const c = res.customer;
-    const rows = [];
-    res.sales.forEach((s) => rows.push({ at: s.at, label: `${s.type === 'return' ? 'مرتجع' : 'فاتورة'} ${s.no}`, debit: s.type === 'return' ? 0 : s.total, credit: s.type === 'return' ? s.total : s.paid }));
-    res.payments.forEach((p) => rows.push({ at: p.at, label: 'تحصيل نقدي', debit: 0, credit: p.amount }));
-    rows.sort((a, b) => new Date(a.at) - new Date(b.at));
+    const st = await PP.get('/api/customers/' + id + '/statement');
+    const c = st.partner;
     PP.modal({
       title: 'كشف حساب — ' + c.name,
       wide: true,
-      body: `<div class="kv" style="margin-bottom:12px"><dt>الهاتف</dt><dd>${PP.esc(c.phone || '—')}</dd><dt>الرصيد الحالي</dt><dd style="color:var(--danger)">${PP.money(c.balance)} ${PP.currency()}</dd></div>
-      <div class="table-wrap"><table class="tbl"><thead><tr><th>التاريخ</th><th>البيان</th><th class="num">عليه</th><th class="num">دفع</th></tr></thead><tbody>
-      ${rows.map((r) => `<tr><td class="small">${PP.dt(r.at)}</td><td>${PP.esc(r.label)}</td><td class="num">${r.debit ? PP.money(r.debit) : ''}</td><td class="num">${r.credit ? PP.money(r.credit) : ''}</td></tr>`).join('') || '<tr><td colspan="4"><div class="empty">مفيش حركة</div></td></tr>'}
+      body: `<div class="kv" style="margin-bottom:12px">
+        <dt>الهاتف</dt><dd>${PP.esc(c.phone || '—')}</dd>
+        <dt>الرصيد الحالي</dt><dd style="color:var(--danger)">${PP.money(st.closing)} ${PP.currency()}</dd>
+        <dt>رصيد أول المدة</dt><dd>${PP.money(st.opening)}</dd>
+      </div>
+      <div class="table-wrap"><table class="tbl"><thead><tr><th>التاريخ</th><th>البيان</th><th class="num">عليه</th><th class="num">دفع / مرتجع</th><th class="num">الرصيد</th></tr></thead><tbody>
+      ${st.rows.map((r) => `<tr><td class="small">${PP.dt(r.at)}</td><td>${PP.esc(r.label)}</td><td class="num">${r.debit ? PP.money(r.debit) : ''}</td><td class="num">${r.credit ? PP.money(r.credit) : ''}</td><td class="num">${PP.money(r.balance)}</td></tr>`).join('') || '<tr><td colspan="5"><div class="empty">مفيش حركة</div></td></tr>'}
       </tbody></table></div>`,
-      footer: `<button class="btn ghost" data-close>إغلاق</button>`,
+      footer: `<button class="btn" id="stPrint">طباعة / PDF</button><button class="btn ghost" data-close>إغلاق</button>`,
+      onOpen: (m) => {
+        m.root.querySelector('#stPrint').onclick = () => PP.openPrint('/print/statement/customer/' + c.id);
+      },
     });
   }
 

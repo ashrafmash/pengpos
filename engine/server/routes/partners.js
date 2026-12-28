@@ -3,6 +3,7 @@
 const { ApiError } = require('../lib/router');
 const { id, str, num, r2, nowISO } = require('../lib/util');
 const logic = require('../lib/logic');
+const statement = require('../lib/statement');
 
 function register(r) {
   // ---------- customers ----------
@@ -72,6 +73,15 @@ function register(r) {
     return { ok: true };
   });
 
+  r.get('/api/customers/:id/statement', (ctx) => {
+    const st = statement.customerStatement(ctx.db, ctx.params.id, {
+      from: ctx.query.get('from') || '',
+      to: ctx.query.get('to') || '',
+    });
+    if (!st) throw new ApiError(404, 'العميل غير موجود');
+    return st;
+  });
+
   r.post('/api/customers/:id/pay', (ctx) => {
     const pay = logic.collectFromCustomer(ctx.db, ctx.user, ctx.params.id, ctx.body || {});
     ctx.store.save();
@@ -124,6 +134,15 @@ function register(r) {
     if (b.balance != null && ctx.user.role === 'owner') s.balance = r2(num(b.balance));
     ctx.store.save();
     return { supplier: s };
+  });
+
+  r.get('/api/suppliers/:id/statement', (ctx) => {
+    const st = statement.supplierStatement(ctx.db, ctx.params.id, {
+      from: ctx.query.get('from') || '',
+      to: ctx.query.get('to') || '',
+    });
+    if (!st) throw new ApiError(404, 'المورد غير موجود');
+    return st;
   });
 
   r.post('/api/suppliers/:id/pay', (ctx) => {

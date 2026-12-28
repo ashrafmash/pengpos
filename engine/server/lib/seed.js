@@ -76,6 +76,7 @@ function seed({ shopName, shopType, ownerName, username, password, pin }) {
     suppliers: [],
     sales: [],
     purchases: [],
+    purchaseReturns: [],
     expenses: [],
     payments: [],
     supplierPayments: [],
@@ -86,7 +87,7 @@ function seed({ shopName, shopType, ownerName, username, password, pin }) {
     stocktakes: [],
     batches: [],
     audit: [],
-    counters: { sale: 0, purchase: 0, job: 0, production: 0, expense: 0, stocktake: 0 },
+    counters: { sale: 0, purchase: 0, purchaseReturn: 0, job: 0, production: 0, expense: 0, stocktake: 0 },
   };
 }
 

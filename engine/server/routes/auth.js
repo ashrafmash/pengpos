@@ -4,6 +4,7 @@ const { ApiError } = require('../lib/router');
 const { hashSecret, verifySecret, createSession } = require('../lib/auth');
 const { seed, ALL_PERMS, CASHIER_PERMS } = require('../lib/seed');
 const shoptypes = require('../shoptypes');
+const recovery = require('../lib/recovery');
 const { id, str, num, r2, nowISO, daysToExpiry } = require('../lib/util');
 
 function publicUser(u) {
@@ -52,6 +53,10 @@ function register(r) {
     if (pin && !/^\d{4,6}$/.test(pin)) throw new ApiError(400, 'الرقم السري للكاشير من 4 لـ 6 أرقام');
 
     const data = seed({ shopName, shopType, ownerName, username, password, pin });
+    // كود استرجاع بيتعرض مرة واحدة وقت التسطيب وبنسخته المشفرة بس بتتحفظ
+    const recoveryCode = recovery.makeCode();
+    data.users[0].recovery = hashSecret(recovery.normalize(recoveryCode));
+    data.users[0].recoveryAt = nowISO();
     if (['screen', 'thermal80', 'thermal58', 'a4'].includes(b.printMode)) {
       data.settings.printMode = b.printMode;
       data.settings.receiptWidth = b.printMode === 'thermal58' ? 58 : 80;
@@ -63,7 +68,7 @@ function register(r) {
     ctx.setSession(session.token);
     ctx.store.audit(user, 'setup', shopName);
     ctx.store.save();
-    return { ok: true, user: publicUser(user), csrf: session.csrf };
+    return { ok: true, user: publicUser(user), csrf: session.csrf, recoveryCode: recoveryCode };
   });
 
   r.post('/api/login', (ctx) => {
@@ -91,6 +96,43 @@ function register(r) {
     ctx.store.audit(user, 'login', '');
     ctx.store.save();
     return { ok: true, user: publicUser(user), csrf: session.csrf };
+  });
+
+  // استرجاع كلمة سر المالك بكود الاسترجاع (من غير إنترنت ومن غير جلسة)
+  r.post('/api/recover', (ctx) => {
+    if (!ctx.db) throw new ApiError(400, 'البرنامج لسه متسطبش');
+    const b = ctx.body || {};
+    const code = recovery.normalize(b.code);
+    const password = String(b.password || '');
+    if (!code) throw new ApiError(400, 'اكتب كود الاسترجاع');
+    if (password.length < 8) throw new ApiError(400, 'كلمة السر الجديدة 8 حروف على الأقل');
+    const owners = ctx.db.users.filter((u) => u.role === 'owner' && u.active !== false && u.recovery);
+    if (!owners.length) throw new ApiError(400, 'مفيش كود استرجاع محفوظ على الجهاز ده');
+    const target = owners.find((u) => verifySecret(code, u.recovery)) || null;
+    if (!target) {
+      ctx.failLogin();
+      throw new ApiError(401, 'كود الاسترجاع غلط');
+    }
+    ctx.resetLogin();
+    target.pass = hashSecret(password);
+    const fresh = recovery.makeCode();
+    target.recovery = hashSecret(recovery.normalize(fresh));
+    target.recoveryAt = nowISO();
+    ctx.store.audit({ id: target.id, name: target.name }, 'password-recover', target.username);
+    ctx.store.save();
+    return { ok: true, username: target.username, recoveryCode: fresh };
+  });
+
+  // كود استرجاع جديد للمالك المسجل دخوله
+  r.post('/api/me/recovery', (ctx) => {
+    if (ctx.user.role !== 'owner') throw new ApiError(403, 'للمالك فقط');
+    const u = ctx.db.users.find((x) => x.id === ctx.user.id);
+    const fresh = recovery.makeCode();
+    u.recovery = hashSecret(recovery.normalize(fresh));
+    u.recoveryAt = nowISO();
+    ctx.store.audit(ctx.user, 'recovery-code-new', u.username);
+    ctx.store.save();
+    return { ok: true, recoveryCode: fresh };
   });
 
   r.post('/api/print-mode', (ctx) => {

@@ -189,7 +189,7 @@ const server = http.createServer(async (req, res) => {
       user = db.users.find((u) => u.id === session.u && u.active !== false) || null;
     }
 
-    const publicPaths = ['/api/status', '/api/setup', '/api/login'];
+    const publicPaths = ['/api/status', '/api/setup', '/api/login', '/api/recover'];
     const openToAll = ['/api/me', '/api/logout', '/api/print-mode', '/api/me/password'];
     if (!publicPaths.includes(pathname)) {
       if (!db) return sendJson(res, 400, { error: 'البرنامج لسه متسطبش' });
@@ -247,7 +247,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method !== 'GET') {
       const k = loginKey(req, (user && user.id) || '');
       const rec = loginFails.get(k);
-      if (rec && rec.until && rec.until > Date.now() && pathname === '/api/login') {
+      if (rec && rec.until && rec.until > Date.now() && (pathname === '/api/login' || pathname === '/api/recover')) {
         return sendJson(res, 429, { error: 'محاولات كثيرة. استنى 5 دقايق وحاول تاني.' });
       }
     }
@@ -338,6 +338,18 @@ const server = http.createServer(async (req, res) => {
         const stt = require('./routes/stocktake');
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
         res.end(print.stocktakeHTML(Object.assign({}, st, { totals: st.totals || stt.totals(st) }), settings));
+        return;
+      }
+      if (pathname.startsWith('/print/statement/')) {
+        const bits = pathname.split('/');
+        const kind = bits[3];
+        const pid = bits[4];
+        const statement = require('./lib/statement');
+        const opts = { from: url.searchParams.get('from') || '', to: url.searchParams.get('to') || '' };
+        const st = kind === 'supplier' ? statement.supplierStatement(db, pid, opts) : statement.customerStatement(db, pid, opts);
+        if (!st) throw new ApiError(404, 'الحساب غير موجود');
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(print.statementHTML(st, settings));
         return;
       }
       if (pathname.startsWith('/print/cash/')) {

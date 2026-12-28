@@ -220,6 +220,28 @@ function register(r) {
     return { purchase: p };
   });
 
+  r.get('/api/purchases/:id', (ctx) => {
+    const purchase = ctx.db.purchases.find((x) => x.id === ctx.params.id);
+    if (!purchase) throw new ApiError(404, 'أمر الشراء غير موجود');
+    const returns = (ctx.db.purchaseReturns || []).filter((r) => r.purchaseId === purchase.id);
+    const remaining = purchase.lines.map((l, i) => ({ index: i, qty: logic.remainingPurchaseQty(ctx.db, purchase, i) }));
+    return { purchase, returns, remaining };
+  });
+
+  r.post('/api/purchases/:id/return', (ctx) => {
+    if (ctx.user.role !== 'owner' && !(ctx.user.perms && ctx.user.perms.purchases)) {
+      throw new ApiError(403, 'مالكش صلاحية المشتريات');
+    }
+    const ret = logic.returnPurchase(ctx.db, ctx.user, ctx.params.id, ctx.body || {});
+    ctx.store.save();
+    return { purchaseReturn: ret, purchase: ctx.db.purchases.find((x) => x.id === ctx.params.id) };
+  });
+
+  r.get('/api/purchase-returns', (ctx) => {
+    const list = (ctx.db.purchaseReturns || []).slice(0, 200);
+    return { purchaseReturns: list, count: list.length };
+  });
+
   // ---------- cash sessions ----------
   r.get('/api/cash/current', (ctx) => {
     const s = logic.currentSession(ctx.db);

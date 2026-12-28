@@ -36,6 +36,7 @@
     camera: '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h3l2-3h6l2 3h3a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="3.6"/>',
     barcode: '<path d="M4 5v14M7.5 5v14M11 5v9M14.5 5v14M18 5v9M20.5 5v14"/>',
     alert: '<path d="M12 3.5l9 16H3z"/><path d="M12 9.5v4.5M12 17v.01"/>',
+    more: '<circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/>',
   };
   PP.svg = function (name, size) {
     const d = P[name] || P.shop;

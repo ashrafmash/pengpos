@@ -73,7 +73,7 @@ async function handleApi(method, pathname, searchParams, headers, bodyObj) {
   let user = null;
   if (session && db) user = db.users.find((u) => u.id === session.u && u.active !== false) || null;
 
-  const publicPaths = ['/api/status', '/api/setup', '/api/login'];
+  const publicPaths = ['/api/status', '/api/setup', '/api/login', '/api/recover'];
   const openToAll = ['/api/me', '/api/logout', '/api/print-mode', '/api/me/password'];
   if (!publicPaths.includes(pathname)) {
     if (!db) return jsonResponse(400, { error: 'البرنامج لسه متسطبش' });
@@ -128,7 +128,7 @@ async function handleApi(method, pathname, searchParams, headers, bodyObj) {
     },
   };
 
-  if (method !== 'GET' && pathname === '/api/login') {
+  if (method !== 'GET' && (pathname === '/api/login' || pathname === '/api/recover')) {
     const k = loginKey(fakeReq, (user && user.id) || '');
     const rec = loginFails.get(k);
     if (rec && rec.until && rec.until > Date.now()) {
@@ -222,6 +222,16 @@ async function handlePrint(pathname, searchParams) {
       if (!st) throw new ApiError(404, 'الجرد غير موجود');
       const stt = require('./routes/stocktake');
       return htmlResponse(200, print.stocktakeHTML(Object.assign({}, st, { totals: st.totals || stt.totals(st) }), settings));
+    }
+    if (pathname.startsWith('/print/statement/')) {
+      const bits = pathname.split('/');
+      const kind = bits[3];
+      const pid = bits[4];
+      const statement = require('./lib/statement');
+      const opts = { from: searchParams.get('from') || '', to: searchParams.get('to') || '' };
+      const st = kind === 'supplier' ? statement.supplierStatement(db, pid, opts) : statement.customerStatement(db, pid, opts);
+      if (!st) throw new ApiError(404, 'الحساب غير موجود');
+      return htmlResponse(200, print.statementHTML(st, settings));
     }
     if (pathname.startsWith('/print/cash/')) {
       const cid = pathname.split('/')[3];

@@ -324,4 +324,73 @@ function stocktakeHTML(st, settings) {
   </body></html>`;
 }
 
-module.exports = { receiptHTML, reportHTML, quoteHTML, cashHTML, stocktakeHTML, resolveMode };
+function statementHTML(st, settings) {
+  const currency = settings.currency || 'ج.م';
+  const isCust = st.kind === 'customer';
+  const p = st.partner || {};
+  const period = st.from || st.to ? 'من ' + esc(st.from || 'البداية') + ' إلى ' + esc(st.to || 'النهارده') : 'كل الحركات';
+  const rows = st.rows
+    .map(
+      (r) => `<tr>
+      <td>${esc(String(r.at).slice(0, 10))}</td>
+      <td>${esc(r.label)}</td>
+      <td class="l">${r.debit ? money(r.debit) : ''}</td>
+      <td class="l">${r.credit ? money(r.credit) : ''}</td>
+      <td class="l">${money(r.balance)}</td>
+    </tr>`
+    )
+    .join('');
+  return `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><title>كشف حساب ${esc(p.name || '')}</title>
+  <style>${baseCss(settings)}
+  @page{size:A4;margin:14mm}
+  body{font-size:12.5px;background:#f3f4f6}
+  .sheet{width:182mm;margin:0 auto;background:#fff;padding:9mm;border-radius:6px}
+  h1{font-size:20px;margin:0}
+  .head{display:flex;justify-content:space-between;align-items:flex-start;border-bottom:3px solid #1f6feb;padding-bottom:8px}
+  .who{margin:12px 0;font-size:14px}
+  table.st{width:100%;border-collapse:collapse;margin-top:6px}
+  table.st th,table.st td{border:1px solid #d7dee8;padding:5px 7px;text-align:right}
+  table.st th{background:#eef4fb}
+  table.st td.l{text-align:left;font-variant-numeric:tabular-nums;white-space:nowrap}
+  table.st tr.opening td{background:#fafbfc;color:#555}
+  table.st tr.total td{font-weight:700;background:#eef4fb}
+  table.st tr.closing td{font-weight:700;font-size:14px}
+  @media print{body{background:#fff}.sheet{width:auto;padding:0}}
+  /* على التليفون الصفحة بتتصغّر تدخل الشاشة بدل ما تتقص */
+  @media screen and (max-width:640px){
+    body{font-size:10.5px;background:#fff}
+    .sheet{width:100%;padding:6px}
+    .head{flex-direction:column;gap:4px}
+    h1{font-size:16px}
+    table.st th,table.st td{padding:4px 3px}
+    table.st th{font-size:9.5px}
+  }
+  </style></head><body>
+  <div class="toolbar"><button onclick="window.print()">طباعة / حفظ PDF</button><button onclick="window.close()">إغلاق</button></div>
+  <div class="sheet">
+    <div class="head">
+      <div><h1>${esc(settings.shopName)}</h1>
+      <div class="muted">${esc(settings.address || '')}${settings.phone ? ' · ت: ' + esc(settings.phone) : ''}</div></div>
+      <div style="text-align:left"><div><b>كشف حساب ${isCust ? 'عميل' : 'مورد'}</b></div><div class="muted">${period}</div>
+      <div class="muted">طُبع: ${fmtDate(new Date().toISOString())}</div></div>
+    </div>
+    <div class="who">
+      <div><b>${esc(p.name || '')}</b></div>
+      ${p.phone ? `<div class="muted">ت: ${esc(p.phone)}</div>` : ''}
+      ${p.address ? `<div class="muted">${esc(p.address)}</div>` : ''}
+    </div>
+    <table class="st">
+      <thead><tr><th style="width:22%">التاريخ</th><th>البيان</th><th style="width:16%">${isCust ? 'عليه' : 'دفعنا'}</th><th style="width:16%">${isCust ? 'دفع / مرتجع' : 'علينا'}</th><th style="width:18%">الرصيد</th></tr></thead>
+      <tbody>
+        <tr class="opening"><td colspan="4">رصيد أول المدة${st.manual ? ' (منهم ' + money(st.manual) + ' رصيد افتتاحي مسجل)' : ''}</td><td class="l">${money(st.opening)}</td></tr>
+        ${rows || '<tr><td colspan="5" class="center muted">مفيش حركات في الفترة دي</td></tr>'}
+        <tr class="total"><td colspan="2">الإجمالي</td><td class="l">${money(st.totals.debit)}</td><td class="l">${money(st.totals.credit)}</td><td class="l"></td></tr>
+        <tr class="closing"><td colspan="4">${isCust ? 'الرصيد آخر المدة (عليه)' : 'المستحق للمورد آخر المدة'}</td><td class="l">${money(st.closing)} ${esc(currency)}</td></tr>
+      </tbody>
+    </table>
+    <div class="muted" style="margin-top:14px;font-size:11px">كشف حساب من دفتر البرنامج، مبني على المستندات المسجلة.${isCust ? ' الرصيد بالموجب يعني على العميل.' : ' الرصيد بالموجب يعني مستحق للمورد.'}</div>
+  </div>
+  </body></html>`;
+}
+
+module.exports = { receiptHTML, reportHTML, quoteHTML, cashHTML, stocktakeHTML, statementHTML, resolveMode };

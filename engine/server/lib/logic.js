@@ -153,11 +153,17 @@ function addBatch(db, product, b, user) {
 }
 
 // takes qtyBase out of the batches, nearest expiry first; returns what it took
-function consumeBatches(db, product, qtyBase) {
+function consumeBatches(db, product, qtyBase, filter) {
   let need = r2(num(qtyBase));
   const taken = [];
   if (!(need > 0)) return taken;
-  for (const b of batchList(db, product.id).sort(fefoSort)) {
+  let list = batchList(db, product.id).sort(fefoSort);
+  if (typeof filter === 'function') {
+    const first = list.filter(filter);
+    const rest = list.filter((b) => !filter(b));
+    list = first.concat(rest);
+  }
+  for (const b of list) {
     if (need <= 0) break;
     const take = Math.min(num(b.qty), need);
     if (!(take > 0)) continue;
@@ -213,7 +219,7 @@ function stockMove(db, product, qtyBase, type, ref, note, user, opts) {
   };
   const q = r2(num(qtyBase));
   if (q < 0 && tracksExpiry(db, product)) {
-    move.batches = consumeBatches(db, product, -q);
+    move.batches = consumeBatches(db, product, -q, o.batchFilter);
     if (move.batches.length) {
       move.batchNo = move.batches[0].batchNo;
       move.expiry = move.batches[0].expiry;
@@ -467,16 +473,39 @@ function completeHeld(db, user, saleId, payload) {
   return sale;
 }
 
+// كم اتارجع قبل كده من نفس سطر الفاتورة: المرتجع ميزيدش عن الأصل
+function returnedQty(db, saleId, index, line) {
+  let n = 0;
+  for (const r of db.sales) {
+    if (r.returnOf !== saleId || r.type !== 'return' || r.status !== 'completed') continue;
+    for (const l of r.lines || []) {
+      const idx = l.lineIndex != null ? l.lineIndex : l.productId === line.productId ? index : -1;
+      if (idx === index) n += num(l.qty);
+    }
+  }
+  return r2(n);
+}
+
+function remainingQty(db, sale, index) {
+  const line = sale.lines[index];
+  if (!line) return 0;
+  return r2(num(line.qty) - returnedQty(db, sale.id, index, line));
+}
+
 function returnSale(db, user, saleId, payload) {
   const orig = byId(db.sales, saleId);
   if (!orig || orig.status !== 'completed' || orig.type !== 'sale') throw new ApiError(404, 'الفاتورة غير موجودة');
-  const wanted = Array.isArray(payload.lines) && payload.lines.length ? payload.lines : orig.lines.map((l, i) => ({ index: i, qty: l.qty }));
+  const wanted = Array.isArray(payload.lines) && payload.lines.length
+    ? payload.lines
+    : orig.lines.map((l, i) => ({ index: i, qty: remainingQty(db, orig, i) }));
   const lines = [];
   for (const w of wanted) {
     const i = Number(w.index);
     const src = orig.lines[i];
     if (!src) continue;
-    const q = Math.min(num(w.qty), src.qty);
+    const remaining = remainingQty(db, orig, i);
+    if (remaining <= 0) continue;
+    const q = Math.min(num(w.qty), remaining);
     if (q <= 0) continue;
     const unitPrice = src.qty > 0 ? src.total / src.qty : 0;
     const srcProduct = byId(db.products, src.productId);
@@ -492,6 +521,7 @@ function returnSale(db, user, saleId, payload) {
     }
     if (left > 0 && backBatches.length) backBatches[backBatches.length - 1].qty = r2(backBatches[backBatches.length - 1].qty + left);
     lines.push({
+      lineIndex: i,
       productId: src.productId,
       name: src.name,
       unit: src.unit,
@@ -509,7 +539,7 @@ function returnSale(db, user, saleId, payload) {
       batches: backBatches,
     });
   }
-  if (!lines.length) throw new ApiError(400, 'مفيش كميات للاسترجاع');
+  if (!lines.length) throw new ApiError(400, 'مفيش كميات للاسترجاع — الكميات دي اتارجعت قبل كده');
   const subtotal = r2(lines.reduce((s, l) => s + l.total, 0));
   const total = subtotal;
   const ret = {
@@ -639,6 +669,115 @@ function createPurchase(db, user, payload) {
   db.purchases.unshift(purchase);
   db.logAudit(user, 'purchase', `${purchase.no} - ${total}`);
   return purchase;
+}
+
+// ---------- purchase returns ----------
+// كم اتارجع قبل كده من سطر أمر الشراء
+function returnedPurchaseQty(db, purchaseId, index) {
+  let n = 0;
+  for (const r of db.purchaseReturns || []) {
+    if (r.purchaseId !== purchaseId) continue;
+    for (const l of r.lines || []) {
+      const idx = l.lineIndex != null ? l.lineIndex : index;
+      if (idx === index) n += num(l.qty);
+    }
+  }
+  return r2(n);
+}
+
+function remainingPurchaseQty(db, purchase, index) {
+  const line = purchase.lines[index];
+  if (!line) return 0;
+  return r2(num(line.qty) - returnedPurchaseQty(db, purchase.id, index));
+}
+
+// مرتجع مشتريات: البضاعة تخرج من المخزون، ومتوسط التكلفة يرجع زي ما كان،
+// ورصيد المورد يقل بقيمة المرتجع.
+function returnPurchase(db, user, purchaseId, payload) {
+  const orig = byId(db.purchases, purchaseId);
+  if (!orig) throw new ApiError(404, 'أمر الشراء غير موجود');
+  if (!Array.isArray(orig.lines) || !orig.lines.length) throw new ApiError(400, 'أمر الشراء فاضي');
+  if (!Array.isArray(db.purchaseReturns)) db.purchaseReturns = [];
+  const wanted = Array.isArray(payload.lines) && payload.lines.length
+    ? payload.lines
+    : orig.lines.map((l, i) => ({ index: i, qty: remainingPurchaseQty(db, orig, i) }));
+  const lines = [];
+  for (const w of wanted) {
+    const i = Number(w.index);
+    const src = orig.lines[i];
+    if (!src) continue;
+    const left = remainingPurchaseQty(db, orig, i);
+    if (left <= 0) continue;
+    const q = num(w.qty);
+    if (q <= 0) continue;
+    if (q > left + 0.0001) throw new ApiError(400, `الكمية أكبر من المتبقي من ${src.name}: المتاح ${left}`);
+    const p = byId(db.products, src.productId);
+    if (!p) throw new ApiError(404, 'الصنف مش موجود: ' + src.name);
+    const factor = num(src.factor) > 0 ? num(src.factor) : 1;
+    const cost = r2(num(src.cost));
+    lines.push({
+      lineIndex: i,
+      productId: p.id,
+      name: p.name,
+      unit: src.unit,
+      factor,
+      qty: r2(q),
+      baseQty: r2(q * factor),
+      cost,
+      total: r2(q * cost),
+    });
+  }
+  if (!lines.length) throw new ApiError(400, 'مفيش كميات للاسترجاع — الكميات دي اتارجعت قبل كده');
+  const total = r2(lines.reduce((s, l) => s + l.total, 0));
+  const ret = {
+    id: id('prt'),
+    no: db.noSeq('purchaseReturn', 'PR'),
+    type: 'purchase-return',
+    at: nowISO(),
+    userId: user.id,
+    userName: user.name,
+    supplierId: orig.supplierId || null,
+    supplierName: orig.supplierName || '',
+    purchaseId: orig.id,
+    purchaseNo: orig.no,
+    lines,
+    total,
+    note: String(payload.note || 'مرتجع مشتريات').slice(0, 300),
+    sessionId: currentSession(db) ? currentSession(db).id : null,
+  };
+
+  for (const l of lines) {
+    const p = byId(db.products, l.productId);
+    if (!p) continue;
+    if (!p.isService) {
+      if (!db.settings.allowNegativeStock && r2(num(p.stock) - l.baseQty) < 0) {
+        throw new ApiError(400, `مش ممكن ترجّع ${l.name} أكتر من اللي في المخزون (المتاح ${p.stock})`);
+      }
+      // نرجّع من نفس تشغيلة أمر الشراء الأول، وبعدين الأقرب انتهاءً
+      const fromPurchase = (b) => b.ref === orig.no && (!l.batchNo || b.batchNo === l.batchNo);
+      const stockBefore = r2(num(p.stock));
+      const costBefore = num(p.cost);
+      stockMove(db, p, -l.baseQty, 'purchase-return', ret.no, orig.no, user, { batchFilter: fromPurchase });
+      // متوسط التكلفة: نشيل قيمة المرتجع بتكلفته، والباقي على الكمية الباقية
+      const after = num(p.stock);
+      if (after > 0 && stockBefore > 0) {
+        const value = stockBefore * costBefore - l.baseQty * l.cost;
+        const newCost = value / after;
+        p.cost = Number.isFinite(newCost) && newCost >= 0 ? r2(newCost) : r2(costBefore);
+      }
+    }
+  }
+
+  if (orig.supplierId) {
+    const sup = byId(db.suppliers, orig.supplierId);
+    if (sup) sup.balance = r2(num(sup.balance) - total);
+  }
+  orig.returnedTotal = r2(num(orig.returnedTotal) + total);
+  orig.returns = Array.isArray(orig.returns) ? orig.returns : [];
+  orig.returns.push(ret.id);
+  db.purchaseReturns.unshift(ret);
+  db.logAudit(user, 'purchase-return', `${orig.no} → ${ret.no} - ${total}`);
+  return ret;
 }
 
 // ---------- production ----------
@@ -876,8 +1015,11 @@ module.exports = {
   holdSale,
   completeHeld,
   returnSale,
+  remainingQty,
   voidSale,
   createPurchase,
+  returnPurchase,
+  remainingPurchaseQty,
   produce,
   collectFromCustomer,
   paySupplier,
