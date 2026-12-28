@@ -293,8 +293,10 @@
 
   function render(host) {
     const cur = PP.currency();
+    const locked = !!(PP.state.me && PP.state.me.dayLocked);
     host.innerHTML = `<div class="pos">
       <section class="pos-products">
+        ${locked ? '<div class="alert danger" id="dayLockedMsg">اليوم مقفول — البيع والتعديل متوقفين لحد ما المالك يفتح اليوم من «الوردية وإغلاق اليوم».</div>' : ''}
         <div class="pos-search">
           <input class="input" id="q" placeholder="${window.matchMedia && window.matchMedia('(max-width: 820px)').matches ? 'ابحث بالاسم أو امسح الباركود…' : 'ابحث بالاسم أو امسح الباركود… (F2)'}" autocomplete="off">
           <button class="btn ghost" id="scanBtn" title="امسح الباركود بكاميرا الموبايل">${PP.svg('barcode', 20)}</button>
@@ -552,6 +554,8 @@
       title: 'الدفع — ' + PP.money(t.total) + ' ' + cur,
       body: `<div class="tabs" style="margin-bottom:12px">
           <button class="tab active" data-m="cash">نقدي</button>
+          <button class="tab" data-m="card">كارت / فيزا</button>
+          <button class="tab" data-m="wallet">محفظة إلكترونية</button>
           ${creditOk ? '<button class="tab" data-m="credit">آجل (على الحساب)</button>' : ''}
         </div>
         <div id="payBody"></div>`,
@@ -587,6 +591,10 @@
               paid.focus();
               paid.select();
             }, 60);
+          } else if (method === 'card' || method === 'wallet') {
+            mm.body.querySelector('#payBody').innerHTML = `
+              <div class="alert info">الفاتورة هتتحصّل ${method === 'card' ? 'بالكارت' : 'بالمحفظة الإلكترونية'} — المبلغ بيدخل حساب البنك أو المحفظة، مش درج الكاشير.</div>
+              <div class="sumrow total"><span>المطلوب</span><span>${PP.money(t.total)} ${cur}</span></div>`;
           } else {
             const c = state.customers.find((x) => x.id === state.customerId);
             mm.body.querySelector('#payBody').innerHTML = `
@@ -622,7 +630,7 @@
               discountValue: state.discount.value,
               method,
               customerId: state.customerId,
-              paid: paidEl ? Number(paidEl.value) || 0 : 0,
+              paid: method === 'credit' && paidEl ? Number(paidEl.value) || 0 : t.total,
               priceList: state.priceList,
             };
             const res = await PP.post('/api/sales', payload);

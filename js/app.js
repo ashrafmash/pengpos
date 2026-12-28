@@ -17,7 +17,7 @@
     { key: 'suppliers', label: 'الموردين', icon: 'suppliers', view: 'suppliers', perm: 'suppliers', owner: true },
     { key: 'customers', label: 'العملاء', icon: 'customers', view: 'customers', perm: 'customers' },
     { key: 'expenses', label: 'المصروفات', icon: 'expenses', view: 'expenses', perm: 'expenses' },
-    { key: 'cash', label: 'الوردية', icon: 'cash', view: 'cash', perm: 'sales' },
+    { key: 'cash', label: 'الوردية واليوم', icon: 'cash', view: 'cash', perm: 'sales' },
     { key: 'production', label: 'الإنتاج', icon: 'production', view: 'production', perm: 'products', module: 'production' },
     { key: 'jobs', label: 'عروض وأوامر', icon: 'jobs', view: 'jobs', perm: 'sales', module: 'jobs' },
     { key: 'reports', label: 'التقارير', icon: 'reports', view: 'reports', perm: 'reports', owner: true },
@@ -41,6 +41,7 @@
     PP.state.modules = me.modules || {};
     PP.state.type = me.shopType;
     PP.state.openSession = me.openSession;
+    PP.state.dayLocked = !!me.dayLocked;
   }
   PP.adopt = adopt;
 
@@ -220,6 +221,7 @@
         <div id="pinErr"></div>
       </div>
       <button class="btn ghost block" id="forgotBtn" style="margin-top:10px">نسيت كلمة السر؟</button>
+      <div id="installBox" style="margin-top:10px"></div>
       <div class="hint center" style="margin-top:8px">الإصدار ${PP.esc(PP.state.version || '')}</div>
     </div></div>`;
 
@@ -234,6 +236,7 @@
     );
 
     $('#forgotBtn').onclick = () => forgotPassword();
+    if (PP.install) PP.install.mount($('#installBox'));
 
     $('#loginUser').addEventListener('submit', async (e) => {
       e.preventDefault();

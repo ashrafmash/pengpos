@@ -391,7 +391,9 @@
       </div>
       <div class="alert info">دي نسخة الموبايل: البرنامج شغال جوه المتصفح والبيانات متخزنة على التليفون نفسه. مفيش سيرفر ومفيش مزامنة مع نسخة الكمبيوتر — خُد نسخة احتياطية من التليفون لو عايز تنقل الشغل لجهاز تاني.</div>
       <div class="hint">البرنامج بيشتغل من غير إنترنت بعد أول تحميل. الخطوط والتقارير والبيانات كلها على التليفون.</div>
+      <div id="installBox" style="margin-top:12px"></div>
     </div>`;
+    if (PP.install) PP.install.mount(body.querySelector('#installBox'));
   }
 
   PP.views.settings = { render };
