@@ -1,4 +1,4 @@
-/* Pengpos 2026-12-28 — phone build engine.
+/* Pengpos 1.3.0 — phone build engine.
    Runs the desktop build's own server logic inside the browser, over IndexedDB. */
 (function () {
 'use strict';
@@ -79,7 +79,7 @@ async function handleApi(method, pathname, searchParams, headers, bodyObj) {
   let user = null;
   if (session && db) user = db.users.find((u) => u.id === session.u && u.active !== false) || null;
 
-  const publicPaths = ['/api/status', '/api/setup', '/api/login'];
+  const publicPaths = ['/api/status', '/api/setup', '/api/login', '/api/recover'];
   const openToAll = ['/api/me', '/api/logout', '/api/print-mode', '/api/me/password'];
   if (!publicPaths.includes(pathname)) {
     if (!db) return jsonResponse(400, { error: 'البرنامج لسه متسطبش' });
@@ -134,7 +134,7 @@ async function handleApi(method, pathname, searchParams, headers, bodyObj) {
     },
   };
 
-  if (method !== 'GET' && pathname === '/api/login') {
+  if (method !== 'GET' && (pathname === '/api/login' || pathname === '/api/recover')) {
     const k = loginKey(fakeReq, (user && user.id) || '');
     const rec = loginFails.get(k);
     if (rec && rec.until && rec.until > Date.now()) {
@@ -228,6 +228,16 @@ async function handlePrint(pathname, searchParams) {
       if (!st) throw new ApiError(404, 'الجرد غير موجود');
       const stt = require('./routes/stocktake');
       return htmlResponse(200, print.stocktakeHTML(Object.assign({}, st, { totals: st.totals || stt.totals(st) }), settings));
+    }
+    if (pathname.startsWith('/print/statement/')) {
+      const bits = pathname.split('/');
+      const kind = bits[3];
+      const pid = bits[4];
+      const statement = require('./lib/statement');
+      const opts = { from: searchParams.get('from') || '', to: searchParams.get('to') || '' };
+      const st = kind === 'supplier' ? statement.supplierStatement(db, pid, opts) : statement.customerStatement(db, pid, opts);
+      if (!st) throw new ApiError(404, 'الحساب غير موجود');
+      return htmlResponse(200, print.statementHTML(st, settings));
     }
     if (pathname.startsWith('/print/cash/')) {
       const cid = pathname.split('/')[3];
@@ -401,7 +411,7 @@ class BrowserStore {
     if (!db) return db;
     // A database saved by an earlier build may be missing a collection the
     // current one expects; add the empty ones instead of failing on them.
-    for (const k of ['categories', 'products', 'customers', 'suppliers', 'sales', 'purchases', 'expenses', 'payments', 'supplierPayments', 'cashSessions', 'stockMoves', 'jobs', 'productions', 'stocktakes', 'batches', 'audit', 'users']) {
+    for (const k of ['categories', 'products', 'customers', 'suppliers', 'sales', 'purchases', 'expenses', 'payments', 'supplierPayments', 'cashSessions', 'stockMoves', 'jobs', 'productions', 'stocktakes', 'batches', 'audit', 'users', 'purchaseReturns']) {
       if (!Array.isArray(db[k])) db[k] = [];
     }
     if (!db.settings) db.settings = {};
@@ -1490,7 +1500,76 @@ function stocktakeHTML(st, settings) {
   </body></html>`;
 }
 
-module.exports = { receiptHTML, reportHTML, quoteHTML, cashHTML, stocktakeHTML, resolveMode };
+function statementHTML(st, settings) {
+  const currency = settings.currency || 'ج.م';
+  const isCust = st.kind === 'customer';
+  const p = st.partner || {};
+  const period = st.from || st.to ? 'من ' + esc(st.from || 'البداية') + ' إلى ' + esc(st.to || 'النهارده') : 'كل الحركات';
+  const rows = st.rows
+    .map(
+      (r) => `<tr>
+      <td>${esc(String(r.at).slice(0, 10))}</td>
+      <td>${esc(r.label)}</td>
+      <td class="l">${r.debit ? money(r.debit) : ''}</td>
+      <td class="l">${r.credit ? money(r.credit) : ''}</td>
+      <td class="l">${money(r.balance)}</td>
+    </tr>`
+    )
+    .join('');
+  return `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><title>كشف حساب ${esc(p.name || '')}</title>
+  <style>${baseCss(settings)}
+  @page{size:A4;margin:14mm}
+  body{font-size:12.5px;background:#f3f4f6}
+  .sheet{width:182mm;margin:0 auto;background:#fff;padding:9mm;border-radius:6px}
+  h1{font-size:20px;margin:0}
+  .head{display:flex;justify-content:space-between;align-items:flex-start;border-bottom:3px solid #1f6feb;padding-bottom:8px}
+  .who{margin:12px 0;font-size:14px}
+  table.st{width:100%;border-collapse:collapse;margin-top:6px}
+  table.st th,table.st td{border:1px solid #d7dee8;padding:5px 7px;text-align:right}
+  table.st th{background:#eef4fb}
+  table.st td.l{text-align:left;font-variant-numeric:tabular-nums;white-space:nowrap}
+  table.st tr.opening td{background:#fafbfc;color:#555}
+  table.st tr.total td{font-weight:700;background:#eef4fb}
+  table.st tr.closing td{font-weight:700;font-size:14px}
+  @media print{body{background:#fff}.sheet{width:auto;padding:0}}
+  /* على التليفون الصفحة بتتصغّر تدخل الشاشة بدل ما تتقص */
+  @media screen and (max-width:640px){
+    body{font-size:10.5px;background:#fff}
+    .sheet{width:100%;padding:6px}
+    .head{flex-direction:column;gap:4px}
+    h1{font-size:16px}
+    table.st th,table.st td{padding:4px 3px}
+    table.st th{font-size:9.5px}
+  }
+  </style></head><body>
+  <div class="toolbar"><button onclick="window.print()">طباعة / حفظ PDF</button><button onclick="window.close()">إغلاق</button></div>
+  <div class="sheet">
+    <div class="head">
+      <div><h1>${esc(settings.shopName)}</h1>
+      <div class="muted">${esc(settings.address || '')}${settings.phone ? ' · ت: ' + esc(settings.phone) : ''}</div></div>
+      <div style="text-align:left"><div><b>كشف حساب ${isCust ? 'عميل' : 'مورد'}</b></div><div class="muted">${period}</div>
+      <div class="muted">طُبع: ${fmtDate(new Date().toISOString())}</div></div>
+    </div>
+    <div class="who">
+      <div><b>${esc(p.name || '')}</b></div>
+      ${p.phone ? `<div class="muted">ت: ${esc(p.phone)}</div>` : ''}
+      ${p.address ? `<div class="muted">${esc(p.address)}</div>` : ''}
+    </div>
+    <table class="st">
+      <thead><tr><th style="width:22%">التاريخ</th><th>البيان</th><th style="width:16%">${isCust ? 'عليه' : 'دفعنا'}</th><th style="width:16%">${isCust ? 'دفع / مرتجع' : 'علينا'}</th><th style="width:18%">الرصيد</th></tr></thead>
+      <tbody>
+        <tr class="opening"><td colspan="4">رصيد أول المدة${st.manual ? ' (منهم ' + money(st.manual) + ' رصيد افتتاحي مسجل)' : ''}</td><td class="l">${money(st.opening)}</td></tr>
+        ${rows || '<tr><td colspan="5" class="center muted">مفيش حركات في الفترة دي</td></tr>'}
+        <tr class="total"><td colspan="2">الإجمالي</td><td class="l">${money(st.totals.debit)}</td><td class="l">${money(st.totals.credit)}</td><td class="l"></td></tr>
+        <tr class="closing"><td colspan="4">${isCust ? 'الرصيد آخر المدة (عليه)' : 'المستحق للمورد آخر المدة'}</td><td class="l">${money(st.closing)} ${esc(currency)}</td></tr>
+      </tbody>
+    </table>
+    <div class="muted" style="margin-top:14px;font-size:11px">كشف حساب من دفتر البرنامج، مبني على المستندات المسجلة.${isCust ? ' الرصيد بالموجب يعني على العميل.' : ' الرصيد بالموجب يعني مستحق للمورد.'}</div>
+  </div>
+  </body></html>`;
+}
+
+module.exports = { receiptHTML, reportHTML, quoteHTML, cashHTML, stocktakeHTML, statementHTML, resolveMode };
 
 },
 "server/lib/logic.js": function(module, exports, require){
@@ -1649,11 +1728,17 @@ function addBatch(db, product, b, user) {
 }
 
 // takes qtyBase out of the batches, nearest expiry first; returns what it took
-function consumeBatches(db, product, qtyBase) {
+function consumeBatches(db, product, qtyBase, filter) {
   let need = r2(num(qtyBase));
   const taken = [];
   if (!(need > 0)) return taken;
-  for (const b of batchList(db, product.id).sort(fefoSort)) {
+  let list = batchList(db, product.id).sort(fefoSort);
+  if (typeof filter === 'function') {
+    const first = list.filter(filter);
+    const rest = list.filter((b) => !filter(b));
+    list = first.concat(rest);
+  }
+  for (const b of list) {
     if (need <= 0) break;
     const take = Math.min(num(b.qty), need);
     if (!(take > 0)) continue;
@@ -1709,7 +1794,7 @@ function stockMove(db, product, qtyBase, type, ref, note, user, opts) {
   };
   const q = r2(num(qtyBase));
   if (q < 0 && tracksExpiry(db, product)) {
-    move.batches = consumeBatches(db, product, -q);
+    move.batches = consumeBatches(db, product, -q, o.batchFilter);
     if (move.batches.length) {
       move.batchNo = move.batches[0].batchNo;
       move.expiry = move.batches[0].expiry;
@@ -1963,16 +2048,39 @@ function completeHeld(db, user, saleId, payload) {
   return sale;
 }
 
+// كم اتارجع قبل كده من نفس سطر الفاتورة: المرتجع ميزيدش عن الأصل
+function returnedQty(db, saleId, index, line) {
+  let n = 0;
+  for (const r of db.sales) {
+    if (r.returnOf !== saleId || r.type !== 'return' || r.status !== 'completed') continue;
+    for (const l of r.lines || []) {
+      const idx = l.lineIndex != null ? l.lineIndex : l.productId === line.productId ? index : -1;
+      if (idx === index) n += num(l.qty);
+    }
+  }
+  return r2(n);
+}
+
+function remainingQty(db, sale, index) {
+  const line = sale.lines[index];
+  if (!line) return 0;
+  return r2(num(line.qty) - returnedQty(db, sale.id, index, line));
+}
+
 function returnSale(db, user, saleId, payload) {
   const orig = byId(db.sales, saleId);
   if (!orig || orig.status !== 'completed' || orig.type !== 'sale') throw new ApiError(404, 'الفاتورة غير موجودة');
-  const wanted = Array.isArray(payload.lines) && payload.lines.length ? payload.lines : orig.lines.map((l, i) => ({ index: i, qty: l.qty }));
+  const wanted = Array.isArray(payload.lines) && payload.lines.length
+    ? payload.lines
+    : orig.lines.map((l, i) => ({ index: i, qty: remainingQty(db, orig, i) }));
   const lines = [];
   for (const w of wanted) {
     const i = Number(w.index);
     const src = orig.lines[i];
     if (!src) continue;
-    const q = Math.min(num(w.qty), src.qty);
+    const remaining = remainingQty(db, orig, i);
+    if (remaining <= 0) continue;
+    const q = Math.min(num(w.qty), remaining);
     if (q <= 0) continue;
     const unitPrice = src.qty > 0 ? src.total / src.qty : 0;
     const srcProduct = byId(db.products, src.productId);
@@ -1988,6 +2096,7 @@ function returnSale(db, user, saleId, payload) {
     }
     if (left > 0 && backBatches.length) backBatches[backBatches.length - 1].qty = r2(backBatches[backBatches.length - 1].qty + left);
     lines.push({
+      lineIndex: i,
       productId: src.productId,
       name: src.name,
       unit: src.unit,
@@ -2005,7 +2114,7 @@ function returnSale(db, user, saleId, payload) {
       batches: backBatches,
     });
   }
-  if (!lines.length) throw new ApiError(400, 'مفيش كميات للاسترجاع');
+  if (!lines.length) throw new ApiError(400, 'مفيش كميات للاسترجاع — الكميات دي اتارجعت قبل كده');
   const subtotal = r2(lines.reduce((s, l) => s + l.total, 0));
   const total = subtotal;
   const ret = {
@@ -2135,6 +2244,115 @@ function createPurchase(db, user, payload) {
   db.purchases.unshift(purchase);
   db.logAudit(user, 'purchase', `${purchase.no} - ${total}`);
   return purchase;
+}
+
+// ---------- purchase returns ----------
+// كم اتارجع قبل كده من سطر أمر الشراء
+function returnedPurchaseQty(db, purchaseId, index) {
+  let n = 0;
+  for (const r of db.purchaseReturns || []) {
+    if (r.purchaseId !== purchaseId) continue;
+    for (const l of r.lines || []) {
+      const idx = l.lineIndex != null ? l.lineIndex : index;
+      if (idx === index) n += num(l.qty);
+    }
+  }
+  return r2(n);
+}
+
+function remainingPurchaseQty(db, purchase, index) {
+  const line = purchase.lines[index];
+  if (!line) return 0;
+  return r2(num(line.qty) - returnedPurchaseQty(db, purchase.id, index));
+}
+
+// مرتجع مشتريات: البضاعة تخرج من المخزون، ومتوسط التكلفة يرجع زي ما كان،
+// ورصيد المورد يقل بقيمة المرتجع.
+function returnPurchase(db, user, purchaseId, payload) {
+  const orig = byId(db.purchases, purchaseId);
+  if (!orig) throw new ApiError(404, 'أمر الشراء غير موجود');
+  if (!Array.isArray(orig.lines) || !orig.lines.length) throw new ApiError(400, 'أمر الشراء فاضي');
+  if (!Array.isArray(db.purchaseReturns)) db.purchaseReturns = [];
+  const wanted = Array.isArray(payload.lines) && payload.lines.length
+    ? payload.lines
+    : orig.lines.map((l, i) => ({ index: i, qty: remainingPurchaseQty(db, orig, i) }));
+  const lines = [];
+  for (const w of wanted) {
+    const i = Number(w.index);
+    const src = orig.lines[i];
+    if (!src) continue;
+    const left = remainingPurchaseQty(db, orig, i);
+    if (left <= 0) continue;
+    const q = num(w.qty);
+    if (q <= 0) continue;
+    if (q > left + 0.0001) throw new ApiError(400, `الكمية أكبر من المتبقي من ${src.name}: المتاح ${left}`);
+    const p = byId(db.products, src.productId);
+    if (!p) throw new ApiError(404, 'الصنف مش موجود: ' + src.name);
+    const factor = num(src.factor) > 0 ? num(src.factor) : 1;
+    const cost = r2(num(src.cost));
+    lines.push({
+      lineIndex: i,
+      productId: p.id,
+      name: p.name,
+      unit: src.unit,
+      factor,
+      qty: r2(q),
+      baseQty: r2(q * factor),
+      cost,
+      total: r2(q * cost),
+    });
+  }
+  if (!lines.length) throw new ApiError(400, 'مفيش كميات للاسترجاع — الكميات دي اتارجعت قبل كده');
+  const total = r2(lines.reduce((s, l) => s + l.total, 0));
+  const ret = {
+    id: id('prt'),
+    no: db.noSeq('purchaseReturn', 'PR'),
+    type: 'purchase-return',
+    at: nowISO(),
+    userId: user.id,
+    userName: user.name,
+    supplierId: orig.supplierId || null,
+    supplierName: orig.supplierName || '',
+    purchaseId: orig.id,
+    purchaseNo: orig.no,
+    lines,
+    total,
+    note: String(payload.note || 'مرتجع مشتريات').slice(0, 300),
+    sessionId: currentSession(db) ? currentSession(db).id : null,
+  };
+
+  for (const l of lines) {
+    const p = byId(db.products, l.productId);
+    if (!p) continue;
+    if (!p.isService) {
+      if (!db.settings.allowNegativeStock && r2(num(p.stock) - l.baseQty) < 0) {
+        throw new ApiError(400, `مش ممكن ترجّع ${l.name} أكتر من اللي في المخزون (المتاح ${p.stock})`);
+      }
+      // نرجّع من نفس تشغيلة أمر الشراء الأول، وبعدين الأقرب انتهاءً
+      const fromPurchase = (b) => b.ref === orig.no && (!l.batchNo || b.batchNo === l.batchNo);
+      const stockBefore = r2(num(p.stock));
+      const costBefore = num(p.cost);
+      stockMove(db, p, -l.baseQty, 'purchase-return', ret.no, orig.no, user, { batchFilter: fromPurchase });
+      // متوسط التكلفة: نشيل قيمة المرتجع بتكلفته، والباقي على الكمية الباقية
+      const after = num(p.stock);
+      if (after > 0 && stockBefore > 0) {
+        const value = stockBefore * costBefore - l.baseQty * l.cost;
+        const newCost = value / after;
+        p.cost = Number.isFinite(newCost) && newCost >= 0 ? r2(newCost) : r2(costBefore);
+      }
+    }
+  }
+
+  if (orig.supplierId) {
+    const sup = byId(db.suppliers, orig.supplierId);
+    if (sup) sup.balance = r2(num(sup.balance) - total);
+  }
+  orig.returnedTotal = r2(num(orig.returnedTotal) + total);
+  orig.returns = Array.isArray(orig.returns) ? orig.returns : [];
+  orig.returns.push(ret.id);
+  db.purchaseReturns.unshift(ret);
+  db.logAudit(user, 'purchase-return', `${orig.no} → ${ret.no} - ${total}`);
+  return ret;
 }
 
 // ---------- production ----------
@@ -2372,8 +2590,11 @@ module.exports = {
   holdSale,
   completeHeld,
   returnSale,
+  remainingQty,
   voidSale,
   createPurchase,
+  returnPurchase,
+  remainingPurchaseQty,
   produce,
   collectFromCustomer,
   paySupplier,
@@ -2487,6 +2708,7 @@ const { ApiError } = require('../lib/router');
 const { hashSecret, verifySecret, createSession } = require('../lib/auth');
 const { seed, ALL_PERMS, CASHIER_PERMS } = require('../lib/seed');
 const shoptypes = require('../shoptypes');
+const recovery = require('../lib/recovery');
 const { id, str, num, r2, nowISO, daysToExpiry } = require('../lib/util');
 
 function publicUser(u) {
@@ -2543,6 +2765,10 @@ function register(r) {
     if (pin && !/^\d{4,6}$/.test(pin)) throw new ApiError(400, 'الرقم السري للكاشير من 4 لـ 6 أرقام');
 
     const data = await seed({ shopName, shopType, ownerName, username, password, pin });
+    // كود استرجاع بيتعرض مرة واحدة وقت التسطيب وبنسخته المشفرة بس بتتحفظ
+    const recoveryCode = recovery.makeCode();
+    data.users[0].recovery = await hashSecret(recovery.normalize(recoveryCode));
+    data.users[0].recoveryAt = nowISO();
     if (['screen', 'thermal80', 'thermal58', 'a4'].includes(b.printMode)) {
       data.settings.printMode = b.printMode;
       data.settings.receiptWidth = b.printMode === 'thermal58' ? 58 : 80;
@@ -2554,7 +2780,7 @@ function register(r) {
     ctx.setSession(session.token);
     ctx.store.audit(user, 'setup', shopName);
     ctx.store.save();
-    return { ok: true, user: publicUser(user), csrf: session.csrf };
+    return { ok: true, user: publicUser(user), csrf: session.csrf, recoveryCode: recoveryCode };
   });
 
   r.post('/api/login', async (ctx) => {
@@ -2585,6 +2811,49 @@ function register(r) {
     ctx.store.audit(user, 'login', '');
     ctx.store.save();
     return { ok: true, user: publicUser(user), csrf: session.csrf };
+  });
+
+  // استرجاع كلمة سر المالك بكود الاسترجاع (من غير إنترنت ومن غير جلسة)
+  r.post('/api/recover', async (ctx) => {
+    if (!ctx.db) throw new ApiError(400, 'البرنامج لسه متسطبش');
+    const b = ctx.body || {};
+    const code = recovery.normalize(b.code);
+    const password = String(b.password || '');
+    if (!code) throw new ApiError(400, 'اكتب كود الاسترجاع');
+    if (password.length < 8) throw new ApiError(400, 'كلمة السر الجديدة 8 حروف على الأقل');
+    const owners = ctx.db.users.filter((u) => u.role === 'owner' && u.active !== false && u.recovery);
+    if (!owners.length) throw new ApiError(400, 'مفيش كود استرجاع محفوظ على الجهاز ده');
+    let target = null;
+    for (const u of owners) {
+      if (await verifySecret(code, u.recovery)) {
+        target = u;
+        break;
+      }
+    }
+    if (!target) {
+      ctx.failLogin();
+      throw new ApiError(401, 'كود الاسترجاع غلط');
+    }
+    ctx.resetLogin();
+    target.pass = await hashSecret(password);
+    const fresh = recovery.makeCode();
+    target.recovery = await hashSecret(recovery.normalize(fresh));
+    target.recoveryAt = nowISO();
+    ctx.store.audit({ id: target.id, name: target.name }, 'password-recover', target.username);
+    ctx.store.save();
+    return { ok: true, username: target.username, recoveryCode: fresh };
+  });
+
+  // كود استرجاع جديد للمالك المسجل دخوله
+  r.post('/api/me/recovery', async (ctx) => {
+    if (ctx.user.role !== 'owner') throw new ApiError(403, 'للمالك فقط');
+    const u = ctx.db.users.find((x) => x.id === ctx.user.id);
+    const fresh = recovery.makeCode();
+    u.recovery = await hashSecret(recovery.normalize(fresh));
+    u.recoveryAt = nowISO();
+    ctx.store.audit(ctx.user, 'recovery-code-new', u.username);
+    ctx.store.save();
+    return { ok: true, recoveryCode: fresh };
   });
 
   r.post('/api/print-mode', async (ctx) => {
@@ -2829,6 +3098,7 @@ async function seed({ shopName, shopType, ownerName, username, password, pin }) 
     suppliers: [],
     sales: [],
     purchases: [],
+    purchaseReturns: [],
     expenses: [],
     payments: [],
     supplierPayments: [],
@@ -2839,7 +3109,7 @@ async function seed({ shopName, shopType, ownerName, username, password, pin }) 
     stocktakes: [],
     batches: [],
     audit: [],
-    counters: { sale: 0, purchase: 0, job: 0, production: 0, expense: 0, stocktake: 0 },
+    counters: { sale: 0, purchase: 0, purchaseReturn: 0, job: 0, production: 0, expense: 0, stocktake: 0 },
   };
 }
 
@@ -2850,15 +3120,43 @@ function blankDataFor(type) {
 module.exports = { seed, VERSION, blankDataFor, ALL_PERMS, CASHIER_PERMS, DEFAULT_PRICE_LISTS };
 
 },
+"server/lib/recovery.js": function(module, exports, require){
+'use strict';
+// كود استرجاع كلمة السر: بيتولد وقت التسطيب، بيتعرض مرة واحدة، وبيتحفظ
+// بصمته (hash) على حساب المالك. من غيره مفيش طريق للداتا لو كلمة السر ضاعت،
+// والبرنامج شغال أوفلاين فمفيش إيميل يبعت كود.
+
+const crypto = require('crypto');
+
+// بدون الحروف والأرقام اللي بتتلخبط في الكتابة (0/O، 1/I/L)
+const ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+
+function makeCode(groups) {
+  const n = (groups || 4) * 4;
+  const bytes = crypto.randomBytes(n);
+  let out = '';
+  for (let i = 0; i < n; i++) out += ALPHABET[bytes[i] % ALPHABET.length];
+  return out.match(/.{4}/g).join('-');
+}
+
+function normalize(code) {
+  return String(code == null ? '' : code)
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '');
+}
+
+module.exports = { makeCode, normalize, ALPHABET };
+
+},
 "package.json": function(module){ module.exports = {
   "name": "pengpos",
-  "version": "1.0.0",
+  "version": "1.3.0",
   "private": true,
   "description": "Pengpos - برنامج نقاط بيع عربي للمحلات الصغيرة (Penglake)",
   "main": "server/server.js",
   "scripts": {
     "start": "node server/server.js",
-    "test": "node test/e2e.js"
+    "test": "node ../../test/e2e.js"
   },
   "engines": {
     "node": ">=18"
@@ -3114,6 +3412,7 @@ module.exports = { register };
 const { ApiError } = require('../lib/router');
 const { id, str, num, r2, nowISO } = require('../lib/util');
 const logic = require('../lib/logic');
+const statement = require('../lib/statement');
 
 function register(r) {
   // ---------- customers ----------
@@ -3183,6 +3482,15 @@ function register(r) {
     return { ok: true };
   });
 
+  r.get('/api/customers/:id/statement', (ctx) => {
+    const st = statement.customerStatement(ctx.db, ctx.params.id, {
+      from: ctx.query.get('from') || '',
+      to: ctx.query.get('to') || '',
+    });
+    if (!st) throw new ApiError(404, 'العميل غير موجود');
+    return st;
+  });
+
   r.post('/api/customers/:id/pay', (ctx) => {
     const pay = logic.collectFromCustomer(ctx.db, ctx.user, ctx.params.id, ctx.body || {});
     ctx.store.save();
@@ -3237,6 +3545,15 @@ function register(r) {
     return { supplier: s };
   });
 
+  r.get('/api/suppliers/:id/statement', (ctx) => {
+    const st = statement.supplierStatement(ctx.db, ctx.params.id, {
+      from: ctx.query.get('from') || '',
+      to: ctx.query.get('to') || '',
+    });
+    if (!st) throw new ApiError(404, 'المورد غير موجود');
+    return st;
+  });
+
   r.post('/api/suppliers/:id/pay', (ctx) => {
     const pay = logic.paySupplier(ctx.db, ctx.user, ctx.params.id, ctx.body || {});
     ctx.store.save();
@@ -3245,6 +3562,142 @@ function register(r) {
 }
 
 module.exports = { register };
+
+},
+"server/lib/statement.js": function(module, exports, require){
+'use strict';
+// كشف حساب عميل أو مورد: الحركات من المستندات نفسها (فواتير، مرتجعات،
+// تحصيلات، مشتريات، سدادات)، ورصيد أول المدة وآخر المدة محسوبين من نفس الحركات.
+// أي رصيد مكتوب على الكارت من غير مستند (رصيد افتتاحي مثلًا) بيتحسب «رصيد افتتاحي».
+
+const { num, r2, dayStart, dayEnd } = require('./util');
+
+function t(at) {
+  const x = new Date(at).getTime();
+  return Number.isFinite(x) ? x : 0;
+}
+
+function inWindow(at, from, to) {
+  const x = t(at);
+  if (from && x < dayStart(from).getTime()) return false;
+  if (to && x > dayEnd(to).getTime()) return false;
+  return true;
+}
+
+function beforeWindow(at, from) {
+  if (!from) return false;
+  return t(at) < dayStart(from).getTime();
+}
+
+function customerDocs(db, customerId) {
+  const docs = [];
+  for (const s of db.sales || []) {
+    if (s.customerId !== customerId) continue;
+    if (s.status !== 'completed') continue;
+    if (s.type === 'return') {
+      docs.push({ at: s.at, kind: 'return', no: s.no, label: 'مرتجع ' + s.no, debit: 0, credit: r2(num(s.total)), ref: s.id });
+    } else {
+      docs.push({
+        at: s.at,
+        kind: 'sale',
+        no: s.no,
+        label: 'فاتورة ' + s.no,
+        debit: r2(num(s.total)),
+        credit: r2(num(s.paid)),
+        due: r2(num(s.due)),
+        ref: s.id,
+      });
+    }
+  }
+  for (const p of db.payments || []) {
+    if (p.customerId !== customerId) continue;
+    docs.push({ at: p.at, kind: 'payment', no: '', label: 'تحصيل' + (p.note ? ' — ' + p.note : ''), debit: 0, credit: r2(num(p.amount)), ref: p.id });
+  }
+  return docs;
+}
+
+function supplierDocs(db, supplierId) {
+  const docs = [];
+  for (const p of db.purchases || []) {
+    if (p.supplierId !== supplierId) continue;
+    docs.push({
+      at: p.at,
+      kind: 'purchase',
+      no: p.no,
+      label: 'شراء ' + p.no,
+      debit: r2(num(p.paid)),
+      credit: r2(num(p.total)),
+      due: r2(num(p.due)),
+      ref: p.id,
+    });
+  }
+  for (const r of db.purchaseReturns || []) {
+    if (r.supplierId !== supplierId) continue;
+    docs.push({ at: r.at, kind: 'purchase-return', no: r.no, label: 'مرتجع شراء ' + r.no, debit: r2(num(r.total)), credit: 0, ref: r.id });
+  }
+  for (const p of db.supplierPayments || []) {
+    if (p.supplierId !== supplierId) continue;
+    docs.push({ at: p.at, kind: 'payment', no: '', label: 'سداد' + (p.note ? ' — ' + p.note : ''), debit: r2(num(p.amount)), credit: 0, ref: p.id });
+  }
+  return docs;
+}
+
+function build(kind, partner, docs, balance, opts) {
+  const from = (opts && opts.from) || '';
+  const to = (opts && opts.to) || '';
+  // للعميل: الرصيد = مدين - دائن. للمورد: الرصيد = دائن - مدين (اللي علينا له)
+  const net = kind === 'customer' ? (d) => r2(num(d.debit) - num(d.credit)) : (d) => r2(num(d.credit) - num(d.debit));
+  const all = docs.slice().sort((a, b) => t(a.at) - t(b.at));
+  const totalAll = r2(all.reduce((s, d) => s + net(d), 0));
+  // الجزء اللي في الرصيد ومالوش مستند وراه
+  const manual = r2(num(partner.balance) - totalAll);
+  const before = r2(all.filter((d) => beforeWindow(d.at, from)).reduce((s, d) => s + net(d), 0));
+  const opening = r2(manual + before);
+  const rows = all.filter((d) => inWindow(d.at, from, to));
+  let running = opening;
+  const out = rows.map((d) => {
+    running = r2(running + net(d));
+    return {
+      at: d.at,
+      kind: d.kind,
+      no: d.no,
+      label: d.label,
+      debit: r2(num(d.debit)),
+      credit: r2(num(d.credit)),
+      balance: running,
+    };
+  });
+  const totals = out.reduce(
+    (a, r) => ({ debit: r2(a.debit + r.debit), credit: r2(a.credit + r.credit) }),
+    { debit: 0, credit: 0 }
+  );
+  return {
+    kind: kind,
+    partner: partner,
+    from: from,
+    to: to,
+    opening: opening,
+    rows: out,
+    totals: totals,
+    closing: running,
+    currentBalance: r2(num(partner.balance)),
+    manual: manual,
+  };
+}
+
+function customerStatement(db, customerId, opts) {
+  const c = (db.customers || []).find((x) => x.id === customerId);
+  if (!c) return null;
+  return build('customer', c, customerDocs(db, customerId), c.balance, opts);
+}
+
+function supplierStatement(db, supplierId, opts) {
+  const s = (db.suppliers || []).find((x) => x.id === supplierId);
+  if (!s) return null;
+  return build('supplier', s, supplierDocs(db, supplierId), s.balance, opts);
+}
+
+module.exports = { customerStatement, supplierStatement };
 
 },
 "server/routes/sales.js": function(module, exports, require){
@@ -3468,6 +3921,28 @@ function register(r) {
     const p = logic.createPurchase(ctx.db, ctx.user, ctx.body || {});
     ctx.store.save();
     return { purchase: p };
+  });
+
+  r.get('/api/purchases/:id', (ctx) => {
+    const purchase = ctx.db.purchases.find((x) => x.id === ctx.params.id);
+    if (!purchase) throw new ApiError(404, 'أمر الشراء غير موجود');
+    const returns = (ctx.db.purchaseReturns || []).filter((r) => r.purchaseId === purchase.id);
+    const remaining = purchase.lines.map((l, i) => ({ index: i, qty: logic.remainingPurchaseQty(ctx.db, purchase, i) }));
+    return { purchase, returns, remaining };
+  });
+
+  r.post('/api/purchases/:id/return', (ctx) => {
+    if (ctx.user.role !== 'owner' && !(ctx.user.perms && ctx.user.perms.purchases)) {
+      throw new ApiError(403, 'مالكش صلاحية المشتريات');
+    }
+    const ret = logic.returnPurchase(ctx.db, ctx.user, ctx.params.id, ctx.body || {});
+    ctx.store.save();
+    return { purchaseReturn: ret, purchase: ctx.db.purchases.find((x) => x.id === ctx.params.id) };
+  });
+
+  r.get('/api/purchase-returns', (ctx) => {
+    const list = (ctx.db.purchaseReturns || []).slice(0, 200);
+    return { purchaseReturns: list, count: list.length };
   });
 
   // ---------- cash sessions ----------
@@ -4106,6 +4581,43 @@ const ATT_DOCS = {
 };
 const ATT_MAX_BYTES = 4 * 1024 * 1024;
 
+function normName(s) {
+  return String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
+}
+
+// فحص النسخة قبل ما نلمس البيانات: كل مستند لازم يشاور على صنف موجود
+function restoreProblems(data) {
+  const problems = [];
+  const productIds = new Set((data.products || []).map((p) => p.id));
+  const checkDoc = (doc, label) => {
+    for (const l of doc.lines || []) {
+      if (!l || !l.productId) continue;
+      if (!productIds.has(l.productId)) {
+        problems.push(label + ' فيها صنف مش موجود في النسخة (' + (l.name || l.productId) + ')');
+        return;
+      }
+    }
+  };
+  for (const s of data.sales || []) checkDoc(s, (s.type === 'return' ? 'مرتجع ' : 'فاتورة ') + (s.no || s.id));
+  for (const p of data.purchases || []) checkDoc(p, 'أمر شراء ' + (p.no || p.id));
+  for (const r of data.purchaseReturns || []) checkDoc(r, 'مرتجع شراء ' + (r.no || r.id));
+  for (const b of data.batches || []) {
+    if (b && b.productId && !productIds.has(b.productId)) {
+      problems.push('تشغيلة ' + (b.batchNo || b.id) + ' مرتبطة بصنف مش موجود');
+      break;
+    }
+  }
+  const saleIds = new Set((data.sales || []).map((s) => s.id));
+  for (const s of data.sales || []) {
+    if (s.returnOf && !saleIds.has(s.returnOf)) {
+      problems.push('مرتجع ' + (s.no || s.id) + ' مرتبط بفاتورة مش موجودة في النسخة');
+      break;
+    }
+  }
+  if (!(data.users || []).some((u) => u && u.role === 'owner')) problems.push('النسخة مفيهاش حساب مالك');
+  return problems;
+}
+
 function attDoc(ctx, docType, docId) {
   const meta = ATT_DOCS[docType];
   if (!meta) throw new ApiError(400, 'نوع المستند غير معروف');
@@ -4302,7 +4814,27 @@ function register(r) {
     if (!Array.isArray(data.users) || !data.users.length) throw new ApiError(400, 'النسخة الاحتياطية مفيهاش مستخدمين');
     if (!data.settings || !shoptypes.get(data.settings.shopType)) throw new ApiError(400, 'نوع المحل في النسخة غير معروف');
     if (!Array.isArray(data.audit)) data.audit = [];
-    if (!data.counters) data.counters = { sale: 0, purchase: 0, job: 0, production: 0, expense: 0 };
+    if (!Array.isArray(data.purchaseReturns)) data.purchaseReturns = [];
+    if (!data.counters) data.counters = { sale: 0, purchase: 0, purchaseReturn: 0, job: 0, production: 0, expense: 0, stocktake: 0 };
+
+    // 1) تأكيد بالكتابة: اسم المحل اللي في النسخة نفسه
+    const backupShop = normName((data.settings && data.settings.shopName) || '');
+    const typed = normName(b.confirmShopName);
+    if (!typed) throw new ApiError(400, 'لازم تكتب اسم المحل اللي في النسخة للتأكيد: "' + backupShop + '"');
+    if (typed !== backupShop) throw new ApiError(400, 'الاسم اللي كتبته مش مطابق لاسم المحل في النسخة. الصح: "' + backupShop + '"');
+
+    // 2) فحص إن كل مستند بيشاور على صنف موجود
+    const problems = restoreProblems(data);
+    if (problems.length) {
+      throw new ApiError(400, problems[0] + (problems.length > 1 ? ' (وكمان ' + (problems.length - 1) + ' مشكلة تانية)' : ''));
+    }
+
+    // 3) المستخدمين الحاليين ما بيتستبدلوش: حساباته تفضل زي ما هي،
+    //    وأي مستخدم في النسخة مش موجود عندنا بيتضاف
+    const currentUsers = Array.isArray(ctx.store.data && ctx.store.data.users) ? ctx.store.data.users.slice() : [];
+    const currentNames = new Set(currentUsers.map((u) => u.username));
+    const added = (data.users || []).filter((u) => u && u.username && !currentNames.has(u.username));
+    data.users = currentUsers.concat(added);
 
     // safety copy of the current database before overwriting it
     const fs = require('fs');
@@ -4328,14 +4860,22 @@ function register(r) {
     ctx.store.save(true);
     ctx.db = ctx.store.data;
 
-    // the session user may not exist in the restored database
+    // جلسة المستخدم الحالي بتفضل شغالة، لأن حساباته ما اتلمستش
     const me = ctx.db.users.find((u) => u.id === ctx.user.id);
     if (!me) {
       const s = require('../lib/auth').createSession(owner, ctx.key);
       ctx.setSession(s.token);
-      return { ok: true, relogin: false, csrf: s.csrf, user: { id: owner.id, name: owner.name, role: owner.role }, attachments: attsRestored };
+      return {
+        ok: true,
+        keptSession: false,
+        csrf: s.csrf,
+        user: { id: owner.id, name: owner.name, role: owner.role },
+        attachments: attsRestored,
+        usersKept: currentUsers.length,
+        usersAdded: added.length,
+      };
     }
-    return { ok: true, relogin: true, attachments: attsRestored };
+    return { ok: true, keptSession: true, attachments: attsRestored, usersKept: currentUsers.length, usersAdded: added.length };
   });
 }
 
